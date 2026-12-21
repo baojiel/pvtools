@@ -100,3 +100,8 @@ data/data_2612_w_rate.parquet
 # raw PVDAQ download (validation), not for git
 data/pvdaq_raw/
 .haiku_test_bundle.tgz
+
+# Generated PVcopilot pipeline reports (from bugFixes)
+reports/
+.llm_id_cache.json
+.pretty_backup/

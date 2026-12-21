@@ -19,10 +19,9 @@ import time
 cborg_API_KEY = os.getenv("cborg_api_key")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
-# client = openai.OpenAI(
-#     api_key=cborg_API_KEY,
-#     base_url="https://api.cborg.lbl.gov"
-# )
+# Provider toggle: set LLM_PROVIDER in .env to "openai" (default) or "cborg" (LBL gateway).
+# Switching providers also swaps the model name (CBORG prefixes it with "openai/").
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openai").lower()  # default kept = master behavior (OpenAI)
 
 client = openai.OpenAI(
     api_key= OPENAI_API_KEY or "missing"
