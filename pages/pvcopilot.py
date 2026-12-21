@@ -102,7 +102,7 @@ import traceback
 # ---------------------------------------------------------------------------
 # Analysis backend.  The filter / normalisation / aggregation / degradation
 # functions now come from analysis_utils_pkg (pvlib + rdtools + pvanalytics);
-# see PKG_MIGRATION_NOTES.md.  Signatures are identical to the hand-written
+# see docs/PKG_MIGRATION_NOTES.md.  Signatures are identical to the hand-written
 # versions kept in analysis_utils.py / pvcopilot_filter_functions.py, which
 # are still used for what has no package equivalent (HW, ARIMA, clear-sky,
 # column identification, overview figures, PVPRO layout estimate).

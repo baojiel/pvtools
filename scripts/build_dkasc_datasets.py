@@ -33,7 +33,7 @@ warnings.filterwarnings("ignore")
 
 import pandas as pd
 
-PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEST = os.path.join(PROJECT_ROOT, "test_datasets")
 MANIFEST = os.path.join(DEST, "new_manifest.csv")
 BASE = "https://solarcentre.spinifexvalley.com.au/export/"

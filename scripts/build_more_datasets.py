@@ -45,7 +45,7 @@ except ModuleNotFoundError as e:
 
 BASE = "https://oedi-data-lake.s3.amazonaws.com/"
 ROOT = "pvdaq/csv/pvdata/"
-PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEST = os.path.join(PROJECT_ROOT, "test_datasets")
 MANIFEST = os.path.join(DEST, "GENERATED_MANIFEST.md")
 

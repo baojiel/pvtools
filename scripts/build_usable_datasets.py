@@ -31,7 +31,7 @@ import pandas as pd
 
 BASE = "https://oedi-data-lake.s3.amazonaws.com/"
 ROOT = "pvdaq/csv/pvdata/"
-DEST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_datasets")
+DEST = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "test_datasets")
 
 # (system_id, output_filename, mode, n_files)
 BUILD_SPECS = [
