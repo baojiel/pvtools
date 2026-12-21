@@ -33,7 +33,47 @@ def _dropdown_block(label_text, dropdown_id, options, default_values):
     )
 
 
-def build_filters(types, advanced_extra=None):
+def _num_range(label, id_min, id_max, vmin, vmax):
+    return html.Div(
+        [
+            html.Label(label, className="filter-label"),
+            html.Div(
+                [
+                    html.Label("Min"),
+                    dcc.Input(id=id_min, type="number", value=vmin, className="filter-input"),
+                    html.Label("Max"),
+                    dcc.Input(id=id_max, type="number", value=vmax, className="filter-input"),
+                ],
+                className="filter-controls",
+            ),
+        ],
+        className="filter-grid-row",
+    )
+
+
+def _multi_row(label, dropdown_id, options, values):
+    return html.Div(
+        [
+            html.Label(label, className="filter-label"),
+            html.Div(
+                dcc.Dropdown(id=dropdown_id, options=options, value=values, multi=True,
+                             clearable=True, placeholder="Select…", className="filter-dropdown",
+                             style={"fontSize": "14px", "minWidth": "320px"}),
+                className="filter-controls",
+            ),
+        ],
+        className="filter-grid-row",
+    )
+
+
+MOUNTING_LABELS = {"ground-rack": "Ground rack", "roof-rack": "Roof rack", "roof-flush": "Roof flush",
+                   "roof-unspecified": "Roof (unspecified)", "rack-unspecified": "Rack (unspecified)",
+                   "tracker": "Tracker", "facade": "Facade", "other": "Other", "not_reported": "Not reported"}
+
+
+def build_filters(types, advanced_extra=None, mountings=(), pvcz_T=(), pvcz_H=(), defaults=None):
+    d = {"rate_min": -20, "rate_max": 5, "duration_min": 0, "duration_max": 50, "capacity_max": 500}
+    d.update(defaults or {})
 
     return html.Div(
 
@@ -95,68 +135,17 @@ def build_filters(types, advanced_extra=None):
 
                         [
 
-                            html.Div(
-                                [
-                                    html.Label(
-                                        "Degradation rate (% / year)",
-                                        className="filter-label"
-                                    ),
-
-                                    html.Div(
-                                        [
-                                            html.Label("Min"),
-                                            dcc.Input(
-                                                id="rate-min",
-                                                type="number",
-                                                value=-20,
-                                                className="filter-input"
-                                            ),
-
-                                            html.Label("Max"),
-                                            dcc.Input(
-                                                id="rate-max",
-                                                type="number",
-                                                value=5,
-                                                className="filter-input"
-                                            ),
-                                        ],
-                                        className="filter-controls"
-                                    ),
-                                ],
-                                className="filter-grid-row"
-                            ),
-
-                            html.Div(
-                                [
-                                    html.Label(
-                                        "Study duration (years)",
-                                        className="filter-label"
-                                    ),
-
-                                    html.Div(
-                                        [
-                                            html.Label("Min"),
-                                            dcc.Input(
-                                                id="duration-min",
-                                                type="number",
-                                                value=0,
-                                                className="filter-input"
-                                            ),
-
-                                            html.Label("Max"),
-                                            dcc.Input(
-                                                id="duration-max",
-                                                type="number",
-                                                value=50,
-                                                className="filter-input"
-                                            ),
-                                        ],
-                                        className="filter-controls"
-                                    ),
-                                ],
-                                className="filter-grid-row"
-                            ),
-
+                            _num_range("Degradation rate (% / year)", "rate-min", "rate-max",
+                                       d["rate_min"], d["rate_max"]),
+                            _num_range("Study duration (years)", "duration-min", "duration-max",
+                                       d["duration_min"], d["duration_max"]),
+                            _multi_row("Mounting", "mounting-filter",
+                                       [{"label": MOUNTING_LABELS.get(m, m), "value": m} for m in mountings],
+                                       list(mountings)),
+                            _multi_row("PVCZ temperature zone", "pvcz-t-filter",
+                                       [{"label": f"T{v}", "value": v} for v in pvcz_T], list(pvcz_T)),
+                            _multi_row("PVCZ humidity zone", "pvcz-h-filter",
+                                       [{"label": f"H{v}", "value": v} for v in pvcz_H], list(pvcz_H)),
                             html.Div(
                                 [
                                     html.Label(
@@ -189,7 +178,7 @@ def build_filters(types, advanced_extra=None):
                                             dcc.Input(
                                                 id="capacity-max",
                                                 type="number",
-                                                value=500,
+                                                value=d["capacity_max"],
                                                 className="filter-input"
                                             ),
                                         ],
@@ -202,7 +191,7 @@ def build_filters(types, advanced_extra=None):
                             html.Div(
                                 [
                                     html.Label(
-                                        "Faults reported",
+                                        "Faults",
                                         className="filter-label"
                                     ),
 
@@ -211,10 +200,11 @@ def build_filters(types, advanced_extra=None):
                                             dcc.Checklist(
                                                 id="faults-filter",
                                                 options=[
-                                                    {"label": "Reported", "value": "reported"},
-                                                    {"label": "Not reported", "value": "not_reported"},
+                                                    {"label": "Causal (linked to the degradation)", "value": "causal"},
+                                                    {"label": "Observed only", "value": "observed"},
+                                                    {"label": "None reported", "value": "not_reported"},
                                                 ],
-                                                value=["reported", "not_reported"],
+                                                value=["causal", "observed", "not_reported"],
                                                 inline=True,
                                                 className="filter-options"
                                             )

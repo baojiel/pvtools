@@ -1296,17 +1296,17 @@ def clear_sky_filter(df, irradiance_key,
                      window_days=30,
                      latitude=None, longitude=None, tilt=None, azimuth=None,
                      altitude=0.0,
-                     csi_threshold=0.15, day_fraction=None, method="auto",
+                     csi_threshold=0.15, day_fraction=None, method="csi",   # was "auto": Reno fails on 5–15 min data
                      min_irradiance=50.0, quantile=0.90, power_key=None,
                      return_info=False):
-    """Keep the points that fall on CLEAR DAYS — same contract as the
-    hand-written ``pvcopilot_filter_functions.clear_sky_filter``: returns
-    ``(normal_indices, outlier_indices)`` and keeps every point of a day it
-    judges clear.
+    """Remove the daytime points that are NOT clear-sky.  Returns
+    ``(normal_indices, outlier_indices)``.
 
-    How a day is judged has changed.  Instead of the hand-written
-    smoothness + energy scores, each DAYTIME sample is classified by a package
-    function against a clear-sky reference (see `clear_sky_reference`):
+    The filter works point by point: each DAYTIME sample (irradiance above
+    ``min_irradiance``) is classified by a package function against a
+    clear-sky reference (see `clear_sky_reference`), and only the cloudy ones
+    are removed.  Night / low-light samples are not judged here; they are left
+    for the low-irradiance filter.
 
     ``method="csi"``   rdtools.filtering.csi_filter — the measured/clear-sky
                        ratio must be within ``csi_threshold`` of 1.
@@ -1314,26 +1314,21 @@ def clear_sky_filter(df, irradiance_key,
                        criteria, which are calibrated for 1-minute GHI.
     ``method="auto"``  reno for data sampled at <= 15 min, csi above that.
 
-    A day is clear when at least ``day_fraction`` of its daytime samples
-    (irradiance above ``min_irradiance``) are classified clear.
-
     Notes
     -----
-    ``energy_threshold`` keeps its old role — the share of the day that must
-    be good — and is used as ``day_fraction`` when that is not given
-    explicitly (same 0.5 default, same direction: higher is stricter).
-    ``smoothness_threshold`` has no counterpart in the package criteria and is
-    accepted only so existing call sites keep working; it is ignored.
+    ``smoothness_threshold``, ``energy_threshold`` and ``day_fraction`` belong
+    to the old whole-day rule and are accepted only so existing call sites
+    keep working; they are ignored.
     With ``return_info=True`` a third element is returned: a dict with
-    ``reference`` (how the reference was built), ``method``, ``n_clear_days``,
-    ``n_days`` and ``interval_min``, for display in the UI.
+    ``reference`` (how the reference was built), ``method``,
+    ``n_clear_points``, ``n_daytime_points``, ``n_clear_days`` (days with at
+    least one clear point), ``n_days`` and ``interval_min``, for the UI.
     """
     irr = _numeric(df[irradiance_key]).clip(lower=0, upper=1500)
-    day_fraction = float(energy_threshold if day_fraction is None else day_fraction)
     interval = _median_interval_minutes(df.index)
 
     info = {"reference": None, "method": None, "n_clear_days": 0, "n_days": 0,
-            "interval_min": interval}
+            "n_clear_points": 0, "n_daytime_points": 0, "interval_min": interval}
     empty = (df.index[:0], df.index)
     if irr.notna().sum() == 0:
         info["reference"] = "no usable irradiance"
@@ -1378,14 +1373,14 @@ def clear_sky_filter(df, irradiance_key,
         clear = _rd_csi_filter(irr, ref_safe, threshold=csi_threshold).fillna(False)
 
     clear = clear.astype(bool) & daytime
+    info["n_clear_points"] = int(clear.sum())
+    info["n_daytime_points"] = int(daytime.sum())
     by_day_clear = clear.groupby(clear.index.normalize()).sum()
     by_day_total = daytime.groupby(daytime.index.normalize()).sum()
-    frac = (by_day_clear / by_day_total.replace(0, np.nan))
-    clear_days = set(frac.index[frac >= day_fraction])
+    info["n_days"] = int((by_day_total > 0).sum())
+    info["n_clear_days"] = int((by_day_clear > 0).sum())
 
-    info["n_days"] = int(frac.notna().sum())
-    info["n_clear_days"] = len(clear_days)
-
-    keep = pd.Series(df.index.normalize().isin(list(clear_days)), index=df.index)
+    # Point-level: drop only the cloudy daytime samples.
+    keep = (clear | ~daytime).reindex(df.index).fillna(True).astype(bool)
     result = (df.index[keep], df.index[~keep])
     return (*result, info) if return_info else result

@@ -27,7 +27,54 @@ df_raw = safe_get_df()
 # df_raw = pd.read_pickle('data_250318.pkl')
 # df_raw = pd.read_pickle('data_250924.pkl')
 
-df = df_raw[(df_raw['duration'] < 100) & (df_raw['rate'] <= 3)]
+
+def _json_set(v):
+    if isinstance(v, str) and v.startswith("["):
+        try:
+            return set(x for x in json.loads(v) if x)
+        except ValueError:
+            return set()
+    return set(v) if isinstance(v, (list, tuple, set)) else set()
+
+
+def _flag(col):
+    return (df_raw[col].fillna(False).astype(bool) if col in df_raw.columns
+            else pd.Series(False, index=df_raw.index))
+
+
+_rate_all = pd.to_numeric(df_raw["rate"], errors="coerce")
+_dur_all = pd.to_numeric(df_raw["duration"], errors="coerce")
+_distinct = ~_flag("exclude_from_rate_figs")       # distinct field data points only
+
+# Page dataset = the paper's "complete info" set (dataset v3.0, 2,113 records / 655 papers:
+# valid rate, PV technology, duration and site coordinates; 1,607 records), restricted to records with
+# site coordinates (map) and rate >= -10 %/yr (extreme values cut, as in the paper's figures).
+if "in_complete_info_set" in df_raw.columns:
+    _complete = (_flag("in_complete_info_set") & df_raw["latitude"].notna() & df_raw["longitude"].notna()
+                 & (_rate_all >= -10))
+else:
+    _complete = (_rate_all.notna() & _distinct & df_raw["pv tech"].notna() & _dur_all.notna()
+                 & df_raw["latitude"].notna() & df_raw["longitude"].notna()
+                 & (_rate_all >= -10))
+df = df_raw[_complete].copy()
+
+# Rate overview set (location not required): distinct field data points, duration > 1 yr,
+# rates with a reversible loss (soiling/shading/snow) known to be inside them left out.
+_rev_inside = (df_raw["reversible_rate_flag"] == "affects") if "reversible_rate_flag" in df_raw.columns \
+    else pd.Series(False, index=df_raw.index)
+# v3.0: the paper's rate-distribution set (1,401 records, median -0.97 %/yr) is flagged in the data.
+PAPER_FIG2_DF = (df_raw[_flag("in_rate_distribution_set")].copy() if "in_rate_distribution_set" in df_raw.columns
+                 else df_raw[_rate_all.notna() & _distinct & _dur_all.notna()
+                             & (_dur_all > 1) & ~_rev_inside].copy())
+_no_fault = PAPER_FIG2_DF["faults"].astype(str).isin(["[]", "None", "nan", ""]) if "faults" in PAPER_FIG2_DF.columns \
+    else pd.Series(True, index=PAPER_FIG2_DF.index)
+NO_FAULT_DF = PAPER_FIG2_DF[_no_fault].copy()
+
+# fault sets per record: causal = linked by the authors to the degradation, observed = any other reported fault
+df["_faults_causal"] = df["faults_causal"].map(_json_set) if "faults_causal" in df.columns else [set()] * len(df)
+df["_faults_observed"] = (df["faults_observed"].map(_json_set) if "faults_observed" in df.columns
+                          else [set()] * len(df))
+df["_faults_all"] = [a | b | set(c) for a, b, c in zip(df["_faults_causal"], df["_faults_observed"], df["faults_list"])]
 _BY_KEY = df.set_index("row_key", drop=False) if "row_key" in df.columns else df.iloc[0:0]
 
 # ─────────────────────────────────────────────────────────────────────
@@ -161,8 +208,15 @@ def _row_to_option(row):
 
 # Pre-loaded options shown when the dropdown is opened with no search term —
 # just the most-populated cities. Searching swaps these out via callback.
-_INITIAL_CITY_OPTIONS = [
-    _row_to_option(row) for _, row in _CITIES_DF.head(200).iterrows()
+# Pinned at the top of the list: our usual sites.
+_PINNED_CITIES = [
+    {"label": "Berkeley, United States", "value": "37.8716,-122.2727"},
+    {"label": "Denver, United States", "value": "39.7392,-104.9903"},
+    {"label": "Las Vegas, United States", "value": "36.1699,-115.1398"},
+]
+_INITIAL_CITY_OPTIONS = _PINNED_CITIES + [
+    o for o in (_row_to_option(row) for _, row in _CITIES_DF.head(200).iterrows())
+    if o["label"] not in {p["label"] for p in _PINNED_CITIES}
 ]
 
 
@@ -203,66 +257,29 @@ def _chart_tile(title, graph, *, subtitle=None):
     )
 
 
-types = ['mono-c-Si', 'multi-c-Si', 'c-Si', 'a-Si', 'CIGS', 'CdTe', 'HIT', 'other']   # c-Si = crystalline, mono/multi not stated
+types = ['mono-c-Si', 'multi-c-Si', 'c-Si', 'a-Si', 'CIGS', 'CdTe', 'HJT', 'thin film', 'mixed', 'other']   # c-Si = crystalline, mono/multi not stated
+types += sorted(t for t in df['pv tech'].dropna().unique() if t not in types)
+
+# advanced-filter options and default ranges, taken from the data so the defaults drop nothing
+MOUNTING_ORDER = ['ground-rack', 'roof-rack', 'roof-flush', 'roof-unspecified', 'rack-unspecified',
+                  'tracker', 'facade', 'other', 'not_reported']
+mountings = [m for m in MOUNTING_ORDER if m in set(df['mounting_detail'].dropna())]
+mountings += sorted(m for m in df['mounting_detail'].dropna().unique() if m not in mountings)
+pvcz_T_levels = sorted(int(v) for v in pd.to_numeric(df['pvcz_T'], errors='coerce').dropna().unique())
+pvcz_H_levels = sorted(int(v) for v in pd.to_numeric(df['pvcz_H'], errors='coerce').dropna().unique())
+_cap_kw = pd.to_numeric(df['system capacity in watts'], errors='coerce') / 1e3
+FILTER_DEFAULTS = {
+    "rate_min": float(np.floor(pd.to_numeric(df['rate'], errors='coerce').min())),
+    "rate_max": float(np.ceil(pd.to_numeric(df['rate'], errors='coerce').max())),
+    "duration_min": 0.0,
+    "duration_max": float(np.ceil(pd.to_numeric(df['duration'], errors='coerce').max())),
+    "capacity_max": float(np.ceil(_cap_kw.max())) if _cap_kw.notna().any() else 500.0,
+}
 filter_text_style = {
     'fontFamily': 'Arial',
     'fontSize': '17px',  # Default size, can be overridden per element
     'color': 'black'
     }
-
-
-# ─────────────────────────────────────────────────────────────────────
-# SHAP analysis — figure data is precomputed offline (see extract_shap.py)
-# from the LightGBM+SHAP pipeline and shipped as data/shap_fig_data.json.
-# Here we only load that file and render Plotly figures in the blue/green
-# scheme (green = more degradation / negative SHAP, blue = less degradation).
-# ─────────────────────────────────────────────────────────────────────
-def _load_shap_data():
-    """Locate data/shap_fig_data.json robustly, regardless of where the app is
-    launched from. Walks up from the cwd, this file, and field_chat's location,
-    checking <ancestor>/data/shap_fig_data.json at each level."""
-    starts = []
-    try:
-        starts.append(os.getcwd())
-    except OSError:
-        pass
-    starts.append(os.path.dirname(os.path.abspath(__file__)))
-    try:
-        from page_supporting_files import field_chat as _fc
-        starts.append(os.path.dirname(os.path.abspath(_fc.__file__)))
-    except Exception:
-        pass
-
-    found = None
-    for start in starts:
-        d = start
-        for _ in range(6):  # walk up a few levels
-            cand = os.path.join(d, "data", "shap_fig_data.json")
-            if os.path.isfile(cand):
-                found = cand
-                break
-            parent = os.path.dirname(d)
-            if parent == d:
-                break
-            d = parent
-        if found:
-            break
-
-    if not found:
-        return None
-    try:
-        with open(found, "r") as fh:
-            return json.load(fh)
-    except (OSError, ValueError):
-        return None
-
-SHOW_SHAP = False      # SHAP figures were computed on the previous dataset; hidden until redone
-SHAP_DATA = _load_shap_data()
-
-# map a ranking-bar label ("PV technology") to its factor key ("pv_tech")
-_SHAP_LABEL_TO_VALUE = (
-    {s["label"]: s["value"] for s in SHAP_DATA["selector"]} if SHAP_DATA else {}
-)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -349,34 +366,6 @@ def build_dataset_knowledge(_df):
             for f, cnt in c.most_common(12):
                 lines.append(f"  - {f}: {cnt}")
 
-    if SHOW_SHAP and SHAP_DATA and SHAP_DATA.get("ranking"):
-        lines.append("\nSHAP factor importance (mean |SHAP|; higher = stronger "
-                     "influence on the modeled degradation rate):")
-        for rk in SHAP_DATA["ranking"]:
-            lines.append(f"  - {rk['label']}: {rk['value']:.2f}")
-
-        factors = SHAP_DATA.get("factors", {})
-        if factors:
-            lines.append("\nSHAP per-category effects (median SHAP in %/yr; a POSITIVE "
-                         "value is associated with LESS degradation, a NEGATIVE value "
-                         "with MORE degradation):")
-            label_by_value = {s["value"]: s["label"] for s in SHAP_DATA.get("selector", [])}
-            for fkey in ["pv_tech", "pv_zone", "mounting", "scope_of_study", "faults"]:
-                fac = factors.get(fkey)
-                if not fac or "levels" not in fac:
-                    continue
-                lv = sorted(fac["levels"], key=lambda x: x.get("median", 0))
-                parts = [f"{l['label']} {l['median']:+.2f}" for l in lv if "median" in l]
-                if parts:
-                    lines.append(f"  {label_by_value.get(fkey, fkey)}: " + ", ".join(parts))
-            dur = factors.get("duration")
-            if dur and dur.get("line_x") and dur.get("line_y"):
-                lx, ly = dur["line_x"], dur["line_y"]
-                lines.append(
-                    f"  Study duration (trend): at ~{lx[0]:.0f} yr median SHAP {ly[0]:+.2f}, "
-                    f"at ~{lx[-1]:.0f} yr median SHAP {ly[-1]:+.2f} "
-                    "(how apparent degradation shifts with exposure length).")
-
     return "\n".join(lines)
 
 
@@ -384,219 +373,6 @@ try:
     DATA_KNOWLEDGE = build_dataset_knowledge(df)
 except Exception as _e:
     DATA_KNOWLEDGE = f"Total studies (records): {len(df)}"
-
-# blue/green diverging scale (matches the GnBu map palette)
-_SHAP_GREEN = (0x2c, 0xa2, 0x5f)   # more degradation (negative SHAP)
-_SHAP_PALE  = (0xea, 0xf3, 0xf0)   # ~0
-_SHAP_BLUE  = (0x08, 0x68, 0xac)   # less degradation (positive SHAP)
-SHAP_COLORSCALE = [[0.0, "#2ca25f"], [0.5, "#eaf3f0"], [1.0, "#0868ac"]]
-
-def _lerp(a, b, t):
-    return tuple(int(round(a[i] + (b[i] - a[i]) * t)) for i in range(3))
-
-def _shap_hex(v, vmax):
-    vmax = vmax if vmax and vmax > 0 else 1.0
-    t = max(-1.0, min(1.0, v / vmax))
-    c = _lerp(_SHAP_PALE, _SHAP_GREEN, -t) if t < 0 else _lerp(_SHAP_PALE, _SHAP_BLUE, t)
-    return f"#{c[0]:02x}{c[1]:02x}{c[2]:02x}"
-
-def _rgba(hex_color, alpha):
-    h = hex_color.lstrip("#")
-    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
-    return f"rgba({r},{g},{b},{alpha})"
-
-
-def build_shap_ranking_fig():
-    """Horizontal bar of mean|SHAP| per factor, coloured by category (blue/green)."""
-    if not SHAP_DATA:
-        return go.Figure()
-    rk = list(reversed(SHAP_DATA["ranking"]))  # smallest first -> largest on top
-    kind_color = {"design": "#0868ac", "measurement": "#41b6c4", "fault": "#78c679"}
-    labels = [r["label"] for r in rk]
-    vals = [r["value"] for r in rk]
-    colors = [kind_color.get(r["kind"], "#0868ac") for r in rk]
-
-    fig = go.Figure(go.Bar(
-        x=vals, y=labels, orientation="h",
-        marker=dict(color=colors, line=dict(color="white", width=1.2)),
-        text=[f"{v:.2f}" for v in vals], textposition="outside",
-        textfont=dict(size=12, color="#444"),
-        cliponaxis=False, showlegend=False,
-        hoverinfo="none",  # no tooltip, but clicks still fire
-    ))
-    # category legend swatches
-    for c, lab in [("#0868ac", "System & site"), ("#41b6c4", "Measurement"),
-                   ("#78c679", "Fault")]:
-        fig.add_trace(go.Scatter(
-            x=[None], y=[None], mode="markers",
-            marker=dict(size=11, color=c, symbol="square"),
-            name=lab, showlegend=True))
-    fig.update_layout(
-        margin=dict(l=6, r=24, t=10, b=34),
-        xaxis_title="Average degradation impact",
-        font=dict(family=_CHART_FONT, size=13),
-        plot_bgcolor="white", paper_bgcolor="white",
-        height=400,
-        legend=dict(orientation="h", y=-0.22, x=0, font=dict(size=11)),
-        xaxis=dict(showgrid=True, gridcolor="#eef0f2", zeroline=False,
-                   range=[0, (max(vals) if vals else 1) * 1.18]),
-        yaxis=dict(showgrid=False),
-    )
-    return fig
-
-
-def build_shap_raincloud_fig(factor):
-    fac = SHAP_DATA["factors"][factor]
-    levels = fac["levels"]
-    vmax = max([1e-6] + [abs(l["median"]) for l in levels])
-    fig = go.Figure()
-    for lv in levels:
-        col = _shap_hex(lv["median"], vmax)
-        fig.add_trace(go.Violin(
-            y=lv["values"], x=[lv["label"]] * len(lv["values"]),
-            name=lv["label"], side="positive", width=0.9,
-            points="all", pointpos=-0.55, jitter=0.25,
-            marker=dict(color=col, size=4, opacity=0.5),
-            line_color=col, fillcolor=_rgba(col, 0.35),
-            box_visible=True, meanline_visible=True,
-            showlegend=False, scalemode="width",
-            hovertemplate=f'{lv["label"]} (n={lv["n"]})<br>SHAP=%{{y:.3f}}<extra></extra>',
-        ))
-    fig.add_hline(y=0, line=dict(color="black", width=1, dash="dot"))
-    # colorbar (green = more degradation, blue = less) — matches the duration fig
-    fig.add_trace(go.Scatter(
-        x=[None], y=[None], mode="markers",
-        marker=dict(color=[0], colorscale=SHAP_COLORSCALE, cmin=-vmax, cmax=vmax,
-                    opacity=0, showscale=True,
-                    colorbar=dict(title=dict(text="Median SHAP<br>(%/yr)",
-                                             font=dict(size=11)),
-                                  tickfont=dict(size=10), thickness=12, len=0.7)),
-        showlegend=False, hoverinfo="skip",
-    ))
-    for c, lab in [("#0868ac", "Less degradation"), ("#2ca25f", "More degradation")]:
-        fig.add_trace(go.Scatter(
-            x=[None], y=[None], mode="markers",
-            marker=dict(size=12, color=c, symbol="square"),
-            name=lab, showlegend=True))
-    fig.update_layout(
-        margin=dict(l=10, r=10, t=34, b=42),
-        font=dict(family=_CHART_FONT, size=13),
-        plot_bgcolor="white", paper_bgcolor="white",
-        yaxis_title="SHAP value (%/yr)", height=400,
-        violingap=0.25, violingroupgap=0,
-        legend=dict(orientation="h", y=1.04, x=1, xanchor="right", font=dict(size=11)),
-        yaxis=dict(showgrid=True, gridcolor="#eef0f2", zeroline=False),
-        xaxis=dict(showgrid=False),
-    )
-    return fig
-
-
-def build_shap_scatter_fig(factor):
-    fac = SHAP_DATA["factors"][factor]
-    py = fac["points_y"]
-    vmax = max([1e-6] + [abs(v) for v in py])
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(
-        x=fac["points_x"], y=py, mode="markers",
-        marker=dict(color=py, colorscale=SHAP_COLORSCALE, cmin=-vmax, cmax=vmax,
-                    size=6, opacity=0.55, line=dict(width=0),
-                    colorbar=dict(title=dict(text="SHAP<br>(%/yr)", font=dict(size=11)),
-                                  tickfont=dict(size=10), thickness=12, len=0.7)),
-        hovertemplate="%{x}<br>SHAP=%{y:.3f}<extra></extra>", showlegend=False,
-    ))
-    fig.add_trace(go.Scatter(
-        x=fac["line_x"], y=fac["line_y"], mode="lines+markers",
-        line=dict(color="black", width=2), marker=dict(color="black", size=7),
-        name="Binned median", showlegend=True,
-    ))
-    fig.add_hline(y=0, line=dict(color="black", width=1, dash="dot"))
-    fig.update_layout(
-        margin=dict(l=10, r=10, t=34, b=42),
-        font=dict(family=_CHART_FONT, size=13),
-        plot_bgcolor="white", paper_bgcolor="white",
-        xaxis_title=fac.get("xlabel", "Study duration (year)"),
-        yaxis_title="SHAP (%/yr)", height=400,
-        legend=dict(orientation="h", y=1.04, x=1, xanchor="right", font=dict(size=11)),
-        xaxis=dict(showgrid=True, gridcolor="#eef0f2", zeroline=False),
-        yaxis=dict(showgrid=True, gridcolor="#eef0f2", zeroline=False),
-    )
-    return fig
-
-
-def build_shap_factor_fig(factor):
-    if not SHAP_DATA or factor not in SHAP_DATA.get("factors", {}):
-        return go.Figure()
-    fac = SHAP_DATA["factors"][factor]
-    if fac.get("kind") == "scatter":
-        return build_shap_scatter_fig(factor)
-    return build_shap_raincloud_fig(factor)
-
-
-def build_shap_body():
-    """The two-column SHAP layout: ranking (left) + selector & factor fig (right)."""
-    title_style = {"fontFamily": _CHART_FONT, "fontSize": "16px",
-                   "fontWeight": "700", "color": "#111827", "marginBottom": "10px"}
-    card_style = {"border": "1px solid #e9ecef", "borderRadius": "16px",
-                  "padding": "16px", "background": "#ffffff", "height": "100%"}
-
-    short = {"pv_tech": "PV tech", "duration": "Duration", "faults": "Faults",
-             "pv_zone": "Climate", "mounting": "Mounting", "scope_of_study": "Scope"}
-
-    if not SHAP_DATA:
-        pills, default_factor, default_title = [], None, ""
-        note = html.Div(
-            "SHAP figure data not found — add data/shap_fig_data.json.",
-            style={"color": "#9ca3af", "fontSize": "13px",
-                   "fontFamily": _CHART_FONT, "marginBottom": "10px"})
-    else:
-        default_factor = SHAP_DATA["selector"][0]["value"]
-        default_title = SHAP_DATA["factors"][default_factor].get("title", "")
-        pills = [
-            html.Button(
-                short.get(s["value"], s["label"]),
-                id={"type": "shap-pill", "index": s["value"]},
-                n_clicks=0,
-                className="shap-pill" + (" shap-pill-active"
-                                         if s["value"] == default_factor else ""),
-            )
-            for s in SHAP_DATA["selector"]
-        ]
-        note = None
-
-    return html.Div([
-        note,
-        dcc.Store(id="shap-selected", data=default_factor),
-        dbc.Row([
-            dbc.Col(
-                html.Div([
-                    html.Div("Importance ranking of factors", style=title_style),
-                    dcc.Graph(id="shap-ranking-graph",
-                              figure=build_shap_ranking_fig(),
-                              config={"displayModeBar": False},
-                              clear_on_unhover=True,
-                              style={"width": "100%"}),
-                ], style=card_style),
-                xs=12, sm=12, md=5, lg=5, xl=5),
-
-            dbc.Col(
-                html.Div([
-                    html.Div(default_title, id="shap-factor-title", style=title_style),
-                    html.Div(pills, className="shap-pill-group"),
-                    dcc.Graph(id="shap-factor-graph",
-                              figure=build_shap_factor_fig(default_factor),
-                              config={"displayModeBar": False},
-                              style={"width": "100%"}),
-                    html.Div(
-                        "(A positive SHAP value is associated with less severe "
-                        "degradation; a negative value with more severe degradation.)",
-                        style={"fontFamily": _CHART_FONT, "fontSize": "12.5px",
-                               "color": "#6b7280", "marginTop": "6px",
-                               "textAlign": "center"}),
-                ], style=card_style),
-                xs=12, sm=12, md=7, lg=7, xl=7),
-        ], className="g-3", style={"marginLeft": "0px", "marginRight": "0px"}),
-    ])
-
 
 def get_layout():
     return layout
@@ -635,6 +411,22 @@ MAP_DETAIL_STYLE = {
     "userSelect": "text",
 }
 MAP_DETAIL_HIDDEN = {"display": "none"}
+LOC_DETAIL_HIDDEN = {"display": "none"}
+LOC_DETAIL_STYLE = {
+    "display": "block", "position": "absolute", "top": 0, "left": 0, "right": 0, "bottom": "10px",
+    "background": "rgba(255,255,255,0.72)", "backdropFilter": "blur(12px)",
+    "WebkitBackdropFilter": "blur(12px)", "border": "1px solid rgba(255,255,255,0.7)",
+    "boxShadow": "0 8px 32px rgba(140,140,140,0.25)", "borderRadius": "12px",
+    "padding": "16px 18px", "overflowY": "auto", "zIndex": 20, "color": "#131314",
+}
+
+# colours for the radius charts: GnBu_r as before, but only its 6 darkest colours;
+# categories beyond the 6th all reuse the 6th colour (no pale tones)
+RADIUS_COLORS = px.colors.sequential.GnBu_r[:6] + [px.colors.sequential.GnBu_r[5]] * 30
+
+MAP_HINT_STYLE = {"position": "absolute", "top": "50%", "left": "50%",
+                  "transform": "translate(-50%, -50%)", "zIndex": 11,
+                  "pointerEvents": "none", "display": "block"}
 
 # the only columns the filtered-data table shows (column -> header)
 TABLE_KEYS = {"title": "Title", "publish year": "Year", "country": "Country", "PV zone": "Climate zone",
@@ -652,6 +444,12 @@ TABLE_TIP = {"rate": "rate", "degradation_metric": "rate", "analysis_method": "r
              "reversible_affecting_rate": "affecting"}
 TABLE_PAGE = 10
 
+
+# Data download: the dataset folder of the PV-LLM GitHub repo (no direct download from the site)
+FIELD_DATA_GITHUB = "https://github.com/baojiel/PV-LLM"
+_DOWNLOAD_ICON = ("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' "
+                  "fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'>"
+                  "<path d='M12 3v12'/><path d='M7 10l5 5 5-5'/><path d='M5 20h14'/></svg>")
 
 # Layout
 layout = html.Div([
@@ -692,26 +490,26 @@ layout = html.Div([
             dbc.Collapse(
                 html.Div([
                     dcc.Markdown(
-                        "- Source papers (~3,900 papers) were retrieved from "
-                        "**Scopus** using keyword-based searches.\n"
-                        "- **ChatGPT and Gemini** were applied to automatically "
-                        "extract degradation information.\n"
-                        "- Degradation rate is reported as a **negative value "
-                        "when power decreases**."
-                    ),
-                    html.Ul([
-                        html.Li(html.A("GitHub Repository", href="https://github.com/DuraMAT/PV-LLM", target="_blank")),
-                        html.Li(html.A("Download Raw Data (DuraMAT Datahub)", href="https://datahub.duramat.org/project/mapping-pv-degradation-by-llm", target="_blank")),
-                    ]),
-                ], style={"color": "#4b5563", "marginTop": "8px"}),
+                        "- **2,113 records** from **655 papers**, **77 countries and regions**\n"
+                        "- **Scopus** and **EU PVSEC** papers, **LLM extraction**, **PDF validation**\n"
+                        "- Negative rate = **power loss**",
+                        className="fd-bullets"),
+                    html.A([
+                        html.Img(src=_DOWNLOAD_ICON, className="fd-repo-icon", alt=""),
+                        html.Span([
+                            html.Span("Download data & GitHub repo", className="fd-repo-title"),
+                            html.Span("PV-LLM on GitHub", className="fd-repo-sub"),
+                        ], className="fd-repo-text"),
+                        html.Span("\u2197", className="fd-repo-arrow"),
+                    ], href=FIELD_DATA_GITHUB, target="_blank", className="fd-repo-btn"),
+                ], className="fd-details"),
                 id="intro-details-collapse",
                 is_open=False,
             ),
         ], xs=12, sm=12, md=12, lg=12, xl=12),
     ]),
 
-    html.H2("Degradation rate map", className="level-1-title",
-            style={"marginTop": "36px", "marginBottom": "6px"}),
+    html.Div(style={"height": "30px"}),   # spacing (former "Degradation rate map" heading removed)
 
     # ── Controls card: structured filters + AI ask-box, above the
     # full-width map (so the map can use the whole page). ──
@@ -724,7 +522,8 @@ layout = html.Div([
             # lives OUTSIDE this box, just below it.
             html.Div(
             [
-                build_filters(types)
+                build_filters(types, mountings=mountings, pvcz_T=pvcz_T_levels,
+                              pvcz_H=pvcz_H_levels, defaults=FILTER_DEFAULTS)
             ]),
 
             # ── AI ask button — sits outside the filter box ──
@@ -735,7 +534,7 @@ layout = html.Div([
                         dbc.Badge("Beta", color="#00B0F0",
                                   className="ms-2",
                                   style={"verticalAlign": "middle"}),
-                        html.Span(id="ai-toggle-caret", children=" ▸",
+                        html.Span(id="ai-toggle-caret", children=" ▾",
                                   style={"marginLeft": "8px",
                                          "fontSize": "13px"}),
                     ],
@@ -903,7 +702,7 @@ layout = html.Div([
                 }
             ),
                 id="ai-collapse",
-                is_open=False,
+                is_open=True,
             ),
 
         ], style={"padding": "0"}),  # end CardBody
@@ -956,6 +755,30 @@ layout = html.Div([
                     "pointerEvents": "none", "zIndex": 10,
                 },
             ),
+
+            # start-up hint, centred on the map; closes on × or on the first point click
+            html.Div(
+                html.Div(
+                    [
+                        html.Span("Click a point on the map to see the details of that study.",
+                                  style={"fontFamily": _CHART_FONT, "fontSize": "15px",
+                                         "fontWeight": "600", "color": "#1f2d3d"}),
+                        html.Button("×", id="map-hint-close", n_clicks=0, title="Close",
+                                    style={"position": "absolute", "top": "6px", "right": "8px",
+                                           "border": "none", "background": "transparent",
+                                           "fontSize": "20px", "lineHeight": "1", "color": "#5b6b7a",
+                                           "cursor": "pointer", "padding": "2px 6px"}),
+                    ],
+                    style={"position": "relative", "pointerEvents": "auto",
+                           "padding": "16px 44px 16px 22px", "borderRadius": "14px",
+                           "background": "rgba(255,255,255,0.72)",
+                           "backdropFilter": "blur(10px)", "WebkitBackdropFilter": "blur(10px)",
+                           "border": "1px solid rgba(255,255,255,0.8)",
+                           "boxShadow": "0 6px 24px rgba(0,0,0,0.12)"},
+                ),
+                id="map-hint",
+                style=MAP_HINT_STYLE,
+            ),
         ],
         style={
             "position": "relative",
@@ -979,10 +802,10 @@ layout = html.Div([
                 dcc.RadioItems(
                     id="analysis-data-scope",
                     options=[
-                        {"label": "Filtered data", "value": "filtered"},
                         {"label": "All data", "value": "all"},
+                        {"label": "No fault", "value": "no_fault"},
                     ],
-                    value="filtered",
+                    value="all",
                     inline=True,
                     className="scope-radio",
                 ),
@@ -1015,7 +838,7 @@ layout = html.Div([
             ], xs=12, sm=12, md=6, lg=6, xl=6),
             dbc.Col([
                 html.Div([
-                    html.Div("Degradation Rate vs Exposure Length",
+                    html.Div("Degradation Rate vs Duration of Measurement",
                              style={"fontFamily": _CHART_FONT,
                                     "fontSize": "15px",
                                     "fontWeight": "600",
@@ -1034,32 +857,6 @@ layout = html.Div([
                           "height": "100%"}),
             ], xs=12, sm=12, md=6, lg=6, xl=6),
         ], className="g-3", style={'marginLeft': '0px', 'marginRight': '0px'}),
-
-        # ── divider between the two parts ──
-        html.Hr(style={"border": "none", "borderTop": "1px solid #eef0f2",
-                       "margin": "24px 0 20px 0"}),
-
-        # ── Part 2: SHAP Analysis — hidden until the analysis is redone on the new dataset ──
-        html.Div(
-            style={"display": "none"} if not SHOW_SHAP else {},
-            children=[
-                html.Div("Impact of Factors on Degradation (using SHAP)",
-                         style={"fontFamily": _CHART_FONT, "fontSize": "21px",
-                                "fontWeight": "700", "color": "#1f2937",
-                                "marginBottom": "4px"}),
-                html.Div(
-                    "How individual factors (e.g. climate zone, PV technology, "
-                    "mounting, and system age) contribute to the degradation rate, "
-                    "quantified with SHAP values.",
-                    style={"fontFamily": _CHART_FONT, "fontSize": "13px",
-                           "color": "#6b7280", "marginBottom": "12px",
-                           "lineHeight": "1.5"}),
-                html.Div(
-                    id="shap-analysis-content",
-                    children=build_shap_body(),
-                ),
-            ],
-        ),
 
     ], style={"padding": "20px", "borderRadius": "18px"}),
 
@@ -1096,6 +893,7 @@ layout = html.Div([
                     dcc.Dropdown(
                         id="city-search",
                         options=_INITIAL_CITY_OPTIONS,
+                        value="37.8716,-122.2727",          # default: Berkeley
                         placeholder="🔍  Type to search worldwide cities...",
                         clearable=True,
                         searchable=True,
@@ -1114,7 +912,7 @@ layout = html.Div([
                                 dcc.Input(
                                     id="lat-input",
                                     type="number",
-                                    value=39.7392,
+                                    value=37.8716,
                                     step=0.0001,
                                     className="form-control",
                                     style={"borderRadius": "6px 0 0 6px"},
@@ -1134,7 +932,7 @@ layout = html.Div([
                                 dcc.Input(
                                     id="lon-input",
                                     type="number",
-                                    value=-104.9903,
+                                    value=-122.2727,
                                     step=0.0001,
                                     className="form-control",
                                     style={"borderRadius": "6px 0 0 6px"},
@@ -1152,21 +950,35 @@ layout = html.Div([
                                style={"fontFamily": "Arial", "fontSize": "13px",
                                       "color": "#6b7280", "marginBottom": "4px",
                                       "display": "block"}),
-                    dbc.InputGroup([
-                        dcc.Input(
-                            id="radius-input",
-                            type="number",
-                            value=100,
-                            min=1,
-                            step=1,
-                            className="form-control",
-                            style={"borderRadius": "6px 0 0 6px"},
-                        ),
-                        dbc.InputGroupText("miles",
-                            style={"backgroundColor": "#f9fafb",
-                                   "color": "#6b7280",
-                                   "fontSize": "13px"}),
-                    ], size="sm", style={"marginBottom": "8px"}),
+                    html.Div([
+                        dbc.InputGroup([
+                            dcc.Input(
+                                id="radius-input",
+                                type="number",
+                                value=100,
+                                min=1,
+                                step=1,
+                                className="form-control",
+                                style={"borderRadius": "6px 0 0 6px"},
+                            ),
+                            dbc.InputGroupText("miles",
+                                style={"backgroundColor": "#f9fafb",
+                                       "color": "#6b7280",
+                                       "fontSize": "13px"}),
+                        ], size="sm", style={"flex": "1 1 auto", "width": "auto"}),
+                        html.Button("Search", id="radius-run-btn", n_clicks=0,
+                                    style={"flex": "0 0 auto", "padding": "6px 18px",
+                                           "border": "none", "borderRadius": "8px",
+                                           "backgroundColor": "#0a539c", "color": "white",
+                                           "fontWeight": "600", "fontSize": "14px",
+                                           "fontFamily": _CHART_FONT, "cursor": "pointer"}),
+                    ], style={"display": "flex", "gap": "10px", "alignItems": "stretch",
+                              "marginBottom": "8px"}),
+
+                    # result of the last search (filled after Search is pressed)
+                    html.Div(id="radius-count",
+                             style={"marginTop": "10px", "color": "#0a539c", "fontWeight": "700",
+                                    "fontSize": "14px", "fontFamily": _CHART_FONT}),
 
                 ], style={
                     "padding": "16px 18px",
@@ -1177,12 +989,17 @@ layout = html.Div([
                     "marginBottom": "12px",
                 }),
 
-                # Map figure
-                dcc.Graph(
-                    id='location-map',
-                    figure={},
-                    config={'scrollZoom': True},
-                )
+                # Map figure + click detail panel (same size as the map)
+                html.Div([
+                    dcc.Graph(
+                        id='location-map',
+                        figure={},
+                        config={'scrollZoom': True},
+                    ),
+                    html.Div(id="loc-map-detail", style=LOC_DETAIL_HIDDEN,
+                             children=[html.Button(id="loc-map-close-btn", n_clicks=0,
+                                                   style={"display": "none"})]),
+                ], style={"position": "relative"})
             ], xs=12, sm=12, md=4, lg=4, xl=4, className="h-100"),
                 
             dbc.Col([
@@ -1193,7 +1010,7 @@ layout = html.Div([
                                      "fontSize": "17px",
                                      "fontWeight": "600",
                                      "color": "#1f2937"}),
-                ], style={"display": "flex", "alignItems": "center",
+                ], style={"display": "flex", "alignItems": "center", "flexWrap": "wrap",
                           "marginBottom": "12px", "marginTop": "0"}),
                 html.Div(id='pie-charts-container')  # placeholder for callback output
             ], xs=12, sm=12, md=8, lg=8, xl=8, className="h-100",
@@ -1202,7 +1019,7 @@ layout = html.Div([
     ], style={"padding": "16px", "borderRadius": "18px"}),
 
     html.P(''),
-    dcc.Markdown("""Dataset version: 2026/10/7
+    dcc.Markdown("""Dataset version: v3.0 (2026/12/08), 2,113 records from 655 papers
                  
                 """.replace('    ', ''), style={'color': 'lightgray'}
     ),
@@ -1301,76 +1118,6 @@ def toggle_intro_details(n_clicks, is_open):
     return new_open, ("Hide details" if new_open else "Details & resources")
 
 
-# ── SHAP: a pill click or a ranking-bar click sets the selected factor ──
-@app.callback(
-    Output("shap-selected", "data"),
-    Input({"type": "shap-pill", "index": dash.ALL}, "n_clicks"),
-    Input("shap-ranking-graph", "clickData"),
-    State("shap-selected", "data"),
-    prevent_initial_call=True,
-)
-def set_shap_selected(pill_clicks, click_data, current):
-    trig = ctx.triggered_id
-    if trig == "shap-ranking-graph":
-        if click_data:
-            label = click_data["points"][0].get("y")
-            return _SHAP_LABEL_TO_VALUE.get(label, current)
-        return current
-    if isinstance(trig, dict) and trig.get("type") == "shap-pill":
-        return trig.get("index", current)
-    return current
-
-
-# ── SHAP: render the selected factor's figure and highlight its pill ──
-@app.callback(
-    Output("shap-factor-graph", "figure"),
-    Output("shap-factor-title", "children"),
-    Output({"type": "shap-pill", "index": dash.ALL}, "className"),
-    Input("shap-selected", "data"),
-    State({"type": "shap-pill", "index": dash.ALL}, "id"),
-    prevent_initial_call=True,
-)
-def render_shap(selected, pill_ids):
-    selected = selected or (SHAP_DATA["selector"][0]["value"] if SHAP_DATA else None)
-    classes = ["shap-pill shap-pill-active" if pid["index"] == selected
-               else "shap-pill" for pid in pill_ids]
-    title = ""
-    if SHAP_DATA and selected in SHAP_DATA.get("factors", {}):
-        title = SHAP_DATA["factors"][selected].get("title", "")
-    return build_shap_factor_fig(selected), title, classes
-
-
-# ── SHAP: highlight the hovered ranking bar (clientside; Plotly's drag layer
-# blocks CSS :hover, so we dim the other bars on hoverData instead) ──
-app.clientside_callback(
-    """
-    function(hoverData, figure) {
-        if (!figure || !figure.data || !figure.data.length) {
-            return window.dash_clientside.no_update;
-        }
-        const fig = JSON.parse(JSON.stringify(figure));
-        const bar = fig.data[0];
-        if (!bar || !bar.y) { return window.dash_clientside.no_update; }
-        const n = bar.y.length;
-        let hovered = -1;
-        if (hoverData && hoverData.points && hoverData.points.length) {
-            const p = hoverData.points[0];
-            if (p.curveNumber === 0) { hovered = p.pointIndex; }
-        }
-        const op = [];
-        for (let i = 0; i < n; i++) {
-            op.push(hovered < 0 ? 0.92 : (i === hovered ? 1.0 : 0.4));
-        }
-        if (!bar.marker) { bar.marker = {}; }
-        bar.marker.opacity = op;
-        return fig;
-    }
-    """,
-    Output("shap-ranking-graph", "figure"),
-    Input("shap-ranking-graph", "hoverData"),
-    State("shap-ranking-graph", "figure"),
-    prevent_initial_call=True,
-)
 
 @app.callback(
     Output("chat-submit", "disabled", allow_duplicate=True),
@@ -1563,6 +1310,65 @@ def handle_chat(submit_clicks, reset_clicks, enter_submit, question):
     return "", "", "", "Send", True, hidden, None, "", details_hidden, overlay_hidden
 
 
+# ─────────────────────────────────────────────────────────────────────
+# Main rate map. Scattermap markers have no outline, so the translucent white
+# rim is a slightly larger white marker drawn under each point. To keep the
+# rim visible where points overlap, the points are split into layers in which
+# no two sites overlap; each layer draws its rims and then its points, so every
+# point sits on its own rim above the points of earlier layers.
+# ─────────────────────────────────────────────────────────────────────
+MAP_POINT_SIZE, MAP_RIM_SIZE = 18, 25
+MAP_RIM_COLOR = "rgba(255,255,255,0.75)"
+MAP_COLORSCALE = px.colors.sequential.GnBu[::-3]
+
+
+def _overlap_layers(lat, lon, min_sep_deg=2.5):
+    """Greedy layer index per point: sites closer than `min_sep_deg` go to different layers.
+    Records at identical coordinates share a layer (they draw as one marker)."""
+    sites = {}
+    for i, key in enumerate(zip(np.round(lat, 4), np.round(lon, 4))):
+        sites.setdefault(key, []).append(i)
+    layer_of = np.zeros(len(lat), dtype=int)
+    placed = []                      # per layer: array of (lat, lon) of its sites
+    for (la, lo), idx in sites.items():
+        for k, pts in enumerate(placed):
+            if not pts or np.min(np.hypot(np.array(pts)[:, 0] - la, np.array(pts)[:, 1] - lo)) >= min_sep_deg:
+                pts.append((la, lo)); layer_of[idx] = k; break
+        else:
+            placed.append([(la, lo)]); layer_of[idx] = len(placed) - 1
+    return layer_of
+
+
+def _rate_map_figure(d):
+    d = d.dropna(subset=["latitude", "longitude"])
+    rate = pd.to_numeric(d["rate"], errors="coerce")
+    cmin = float(np.floor(rate.min())) if rate.notna().any() else -10.0
+    cmax = float(np.ceil(rate.max())) if rate.notna().any() else 2.0
+    layers = _overlap_layers(d["latitude"].to_numpy(float), d["longitude"].to_numpy(float)) if len(d) else []
+
+    def _txt(c):
+        return d[c].astype(object).where(d[c].notna(), "N/A").astype(str) if c in d.columns else pd.Series("N/A", index=d.index)
+
+    hover = ("Rate: " + rate.map(lambda v: f"{v:.2f}") + " %/yr<br>Year: " + _txt("publish year").str.replace(".0", "", regex=False)
+             + "<br>Country: " + _txt("country") + "<br>Duration: " + _txt("duration") + " yr<br>PV tech: " + _txt("pv tech")
+             + "<br>Climate: " + _txt("pvcz_label") + " (" + _txt("PV zone") + ")")
+    fig = go.Figure()
+    for k in (sorted(set(layers)) if len(d) else []):
+        m = layers == k
+        sub = d[m]
+        fig.add_trace(go.Scattermap(lat=sub["latitude"], lon=sub["longitude"], mode="markers",
+                                    marker=dict(size=MAP_RIM_SIZE, color=MAP_RIM_COLOR),
+                                    hoverinfo="skip", showlegend=False))
+        fig.add_trace(go.Scattermap(lat=sub["latitude"].astype(float).tolist(), lon=sub["longitude"].astype(float).tolist(),
+                                    mode="markers",
+                                    marker=dict(size=MAP_POINT_SIZE, color=rate[m].astype(float).tolist(),
+                                                coloraxis="coloraxis", opacity=0.92),
+                                    customdata=[[int(k)] for k in sub["row_key"]] if "row_key" in sub.columns else None,
+                                    hovertext=hover[m], hoverinfo="text", showlegend=False))
+    fig.update_layout(coloraxis=dict(colorscale=MAP_COLORSCALE, cmin=cmin, cmax=cmax))
+    return fig
+
+
 @app.callback(
     [
         Output('field-map', 'figure'),
@@ -1584,6 +1390,9 @@ def handle_chat(submit_clicks, reset_clicks, enter_submit, question):
         Input('duration-max', 'value'),
         Input("chat-filtered-data", "data"),
         Input("analysis-data-scope", "value"),
+        Input('mounting-filter', 'value'),
+        Input('pvcz-t-filter', 'value'),
+        Input('pvcz-h-filter', 'value'),
     ]
 )
 def update_map_and_histogram(
@@ -1600,6 +1409,9 @@ def update_map_and_histogram(
     duration_max,
     chat_filtered_index,
     analysis_scope,
+    selected_mountings,
+    selected_pvcz_t,
+    selected_pvcz_h,
 ):
     # If any categorical filter is empty → show nothing
     if (
@@ -1607,7 +1419,10 @@ def update_map_and_histogram(
         not selected_zones or
         not selected_scopes or
         not capacity_report_filter or
-        not faults_filter
+        not faults_filter or
+        not selected_mountings or
+        not selected_pvcz_t or
+        not selected_pvcz_h
     ):
         empty_fig = {
             "data": [],
@@ -1626,10 +1441,19 @@ def update_map_and_histogram(
 
         return empty_fig, empty_fig, "No data selected", empty_fig
     
+    # records without a broad climate zone stay in while every zone is selected
+    _zone_ok = df['PV zone'].isin(selected_zones)
+    if set(selected_zones) >= {"Moderate", "Desert", "Hot & Humid", "Snow"}:
+        _zone_ok |= df['PV zone'].isna()
+    _pT = pd.to_numeric(df['pvcz_T'], errors='coerce')
+    _pH = pd.to_numeric(df['pvcz_H'], errors='coerce')
     filtered_df = df[
         df['pv tech'].isin(selected_types) &
-        df['PV zone'].isin(selected_zones) &
-        df['scope of study'].isin(selected_scopes)
+        _zone_ok &
+        df['scope of study'].isin(selected_scopes) &
+        df['mounting_detail'].isin(selected_mountings) &
+        (_pT.isin(selected_pvcz_t) | (_pT.isna() & (len(selected_pvcz_t) == len(pvcz_T_levels)))) &
+        (_pH.isin(selected_pvcz_h) | (_pH.isna() & (len(selected_pvcz_h) == len(pvcz_H_levels))))
     ]
 
     # apply LLM filter if present
@@ -1638,25 +1462,16 @@ def update_map_and_histogram(
             filtered_df.index.intersection(chat_filtered_index)
         ]
 
-    FAULTS_COL = 'faults_list'
-
-    # Faults masks
-    reported_faults_mask = filtered_df[FAULTS_COL].apply(
-        lambda x: len(x) > 0
-    )
-
-    not_reported_faults_mask = filtered_df[FAULTS_COL].apply(
-        lambda x: len(x) == 0
-    )
-
-    faults_mask = False
-
-    if 'reported' in faults_filter:
-        faults_mask |= reported_faults_mask
-
+    # Faults: causal (linked by the authors to the degradation) / observed only / none reported
+    _has_causal = filtered_df['_faults_causal'].map(len) > 0
+    _has_any = filtered_df['_faults_all'].map(len) > 0
+    faults_mask = pd.Series(False, index=filtered_df.index)
+    if 'causal' in faults_filter:
+        faults_mask |= _has_causal
+    if 'observed' in faults_filter:
+        faults_mask |= (_has_any & ~_has_causal)
     if 'not_reported' in faults_filter:
-        faults_mask |= not_reported_faults_mask
-
+        faults_mask |= ~_has_any
     filtered_df = filtered_df[faults_mask]
 
     SYSTEM_CAP_COL = 'system capacity in watts'
@@ -1669,7 +1484,8 @@ def update_map_and_histogram(
     # Reported systems
     if 'reported' in capacity_report_filter:
         cap_min_w = (capacity_min or 0) * 1e3
-        cap_max_w = (capacity_max or float('inf')) * 1e3
+        cap_max_w = (float('inf') if capacity_max in (None, FILTER_DEFAULTS["capacity_max"])
+                     else capacity_max * 1e3)
 
         capacity_mask |= (
             reported_mask &
@@ -1683,37 +1499,17 @@ def update_map_and_histogram(
 
     filtered_df = filtered_df[capacity_mask]
     
-    if rate_min is not None:
+    # a bound left at its default (the data range) does not filter
+    if rate_min is not None and rate_min != FILTER_DEFAULTS["rate_min"]:
         filtered_df = filtered_df[filtered_df['rate'] >= rate_min]
-    if rate_max is not None:
+    if rate_max is not None and rate_max != FILTER_DEFAULTS["rate_max"]:
         filtered_df = filtered_df[filtered_df['rate'] <= rate_max]
-    if duration_min is not None:
+    if duration_min is not None and duration_min != FILTER_DEFAULTS["duration_min"]:
         filtered_df = filtered_df[filtered_df['duration'] >= duration_min]
-    if duration_max is not None:
+    if duration_max is not None and duration_max != FILTER_DEFAULTS["duration_max"]:
         filtered_df = filtered_df[filtered_df['duration'] <= duration_max]
     
-    fig = px.scatter_map(
-        filtered_df,
-        lat='latitude',
-        lon='longitude',
-        color='rate',
-        # size='rate_abs',
-        size_max=60,
-        zoom=3,
-        color_continuous_scale=px.colors.sequential.GnBu[::-3],
-        hover_data={"rate": True, "publish year": True, 
-                    "country": True, "paper id": True,
-                    "duration": True, "confidence level": True,
-                    "PV zone": True},
-        custom_data=["row_key"] if "row_key" in filtered_df.columns else None,
-    )
-
-    fig.update_traces(
-        marker=dict(
-            size=14,
-            opacity=0.8
-        )
-    )
+    fig = _rate_map_figure(filtered_df)
 
     fig.update_layout(
         # title=dict(text='Worldwide PV degradation rate'),
@@ -1744,7 +1540,9 @@ def update_map_and_histogram(
     
     # The Part-1 analysis figures can reflect either the filtered subset or the
     # entire dataset, controlled by the "Filtered data / All data" toggle.
-    analysis_df = (df if (analysis_scope == "all") else filtered_df).copy()
+    # "All data" = the rate-analysis set of the paper (Fig. 2): distinct field data
+    # points only, duration > 1 yr, rate >= -10 %/yr (drops the extreme values).
+    analysis_df = (NO_FAULT_DF if analysis_scope == "no_fault" else PAPER_FIG2_DF).copy()
 
     # Coerce the numeric columns to plain numpy float64. The loaded data may use
     # pandas nullable dtypes (Float64) or strings depending on the source file,
@@ -1759,11 +1557,10 @@ def update_map_and_histogram(
     median_rate = float(np.median(rate_np)) if rate_np.size else float("nan")
     std_rate = float(np.std(rate_np, ddof=1)) if rate_np.size > 1 else float("nan")
     
-    hist_fig = px.histogram(
-        analysis_df,
-        x='rate',
-        nbins=50,
-    )
+    HIST_BIN = 0.25          # %/yr, as in the paper's Fig. 2
+    hist_fig = px.histogram(analysis_df, x='rate')
+    hist_fig.update_traces(xbins=dict(start=np.floor(np.nanmin(rate_np)) if rate_np.size else -10,
+                                      size=HIST_BIN), selector=dict(type="histogram"))
 
     def _stat_pill(label, value, color="#374151"):
         return html.Span(
@@ -1785,22 +1582,21 @@ def update_map_and_histogram(
     data_info = html.Div([
         _stat_pill("Mean", f"{mean_rate:.2f}%/y", color="#10b981"),
         _stat_pill("Median", f"{median_rate:.2f}%/y", color="#1e3a8a"),
-    ], style={"marginBottom": "6px"})
+    ] + ([html.Div("Duration > 1 yr; rates affected by reversible losses excluded"
+                   + ("; no fault reported" if analysis_scope == "no_fault" else ""),
+                   style={"fontSize": "11.5px", "color": "#6b7280", "marginTop": "4px",
+                          "fontFamily": _CHART_FONT})]),
+        style={"marginBottom": "6px"})
 
     # Calculate KDE (guarded: needs at least 2 distinct numeric values)
     if rate_np.size > 1 and np.ptp(rate_np) > 0:
-        kde = gaussian_kde(rate_np)
+        # fixed 0.18 %/yr bandwidth, as in the paper's Fig. 2
+        _sd = float(np.std(rate_np, ddof=1))
+        kde = gaussian_kde(rate_np, bw_method=(0.18 / _sd) if _sd > 0 else None)
 
-        # Generate x values for KDE curve
-        x_values = np.linspace(rate_np.min(), rate_np.max(), 200)
-
-        # Evaluate KDE at x values
-        y_values = kde(x_values)
-
-        # Scale y_values to match the histogram counts (important for visual fit)
-        counts, bin_edges = np.histogram(rate_np, bins=50)
-        if y_values.max() > 0:
-            y_values = y_values * (counts.max() / y_values.max())
+        # KDE on a fine grid, scaled to cases per histogram bin
+        x_values = np.arange(rate_np.min() - 0.5, rate_np.max() + 0.5, 0.02)
+        y_values = kde(x_values) * rate_np.size * HIST_BIN
 
         # Add the KDE trace
         hist_fig.add_trace(go.Scatter(
@@ -1818,11 +1614,10 @@ def update_map_and_histogram(
     # Drop NaNs to avoid issues
     values = analysis_df['rate'].dropna()
 
-    # Compute histogram counts using numpy
-    counts, bins = np.histogram(values, bins=25)
-
-    # Max y-value = tallest bar
-    max_count = counts.max()
+    # line height = tallest bar (same 0.25 %/yr bins as the histogram)
+    _edges = np.arange(np.floor(values.min()), np.ceil(values.max()) + HIST_BIN, HIST_BIN) if len(values) else [0, 1]
+    counts, bins = np.histogram(values, bins=_edges)
+    max_count = counts.max() if len(counts) else 1
 
     hist_fig.add_trace(go.Scatter(x=[mean_rate, mean_rate], y=[0, max_count],
         mode='lines', line=dict(color='#009546', dash='dash'), name='Mean'))
@@ -1843,6 +1638,8 @@ def update_map_and_histogram(
         margin=dict(l=2, t=20),
         height=330,
     )
+    # view window -10..4 %/yr (statistics above use every record; a few rates below -10 fall outside the view)
+    hist_fig.update_xaxes(range=[-10.5, 4])
 
     duration_fig = px.scatter(analysis_df, x='duration', y='rate',
                               marginal_x="histogram", marginal_y="histogram",
@@ -1860,10 +1657,11 @@ def update_map_and_histogram(
     )
 
     duration_fig.update_layout(
-        xaxis_title='Exposure length (year)',
+        xaxis_title='Duration of measurement (year)',
         yaxis_title='Degradation Rate (%/year)',
         height=330,
     )
+    duration_fig.update_yaxes(range=[-10.5, 4], row=1, col=1)
 
     return fig, hist_fig, data_info, duration_fig
 
@@ -1950,6 +1748,30 @@ def _detail(kind, sel):
 _RAW_LABEL = {"affecting": "Why"}
 
 
+# PV climate zone (PVCZ) shown in the detail panel; hover links to the PV Climate Stressors tool.
+PVCZ_TOOL_URL = "/pv-climate-stressors"
+
+
+def _pvcz_value(sel):
+    lab, zone = sel.get("pvcz_label"), sel.get("PV zone")
+    if _nil(lab):
+        return "N/A" if _nil(zone) else str(zone)
+    return str(lab) if _nil(zone) else f"{lab} ({zone})"
+
+
+def _pvcz_detail(sel):
+    out = []
+    t, h = sel.get("pvcz_T"), sel.get("pvcz_H")
+    if not _nil(t) and not _nil(h):
+        out.append(html.Div([html.B("Zones: "), f"temperature T{int(float(t))}, humidity H{int(float(h))}"]))
+    if not _nil(sel.get("koppen_zone")):
+        out.append(html.Div([html.B("Köppen: "), str(sel.get("koppen_zone"))]))
+    out.append(html.Div(html.A("Explore PV climate zones on PV Tools →", href=PVCZ_TOOL_URL,
+                               target="_blank", style={"color": "#0a539c", "fontWeight": "600"}),
+                        style={"marginTop": "4px"}))
+    return out
+
+
 def _detail_md(kind, sel):
     """the same detail as markdown, for the table tooltips"""
     lines, raw = _DETAIL[kind]
@@ -2015,6 +1837,96 @@ def _detail_row(label, value, *, is_link=False, href=None, detail=None):
     )
 
 
+# start-up hint: hide on × or as soon as a point is clicked
+@app.callback(
+    Output("map-hint", "style"),
+    Input("map-hint-close", "n_clicks"),
+    Input("field-map", "clickData"),
+    prevent_initial_call=True,
+)
+def hide_map_hint(_n, _click):
+    return dict(MAP_HINT_STYLE, display="none")
+
+
+def _close_button(btn_id):
+    return html.Button(
+        "✕",
+        id=btn_id,
+        n_clicks=0,
+        style={
+            "position": "absolute", "top": "12px", "right": "12px",
+            "background": "rgba(255,255,255,0.7)",
+            "border": "1px solid rgba(0,0,0,0.12)",
+            "borderRadius": "50%", "width": "26px", "height": "26px",
+            "fontSize": "12px", "color": "#6b7280", "cursor": "pointer",
+            "display": "flex", "alignItems": "center",
+            "justifyContent": "center", "padding": "0",
+            "lineHeight": "1", "zIndex": 1000,
+        },
+    )
+
+
+def _record_detail_body(sel):
+    """Detail rows of one data point (shared by the main map and the radius map)."""
+    doi = sel['doi']
+    try:
+        cap_kw = f'{sel["system capacity"] / 1000:g} kW'
+    except (TypeError, ValueError):
+        cap_kw = "Not reported"
+
+    # publish year is stored as a float (e.g. 2020.0) — show it as an integer
+    try:
+        year_display = str(int(float(sel.get("publish year"))))
+    except (TypeError, ValueError):
+        year_display = "N/A"
+
+    return [
+        html.P("DEGRADATION DATA POINT", style={
+            "fontSize": "11px", "fontWeight": "700", "letterSpacing": "1.3px",
+            "color": "#9ca3af", "margin": "0 0 4px 0",
+        }),
+        html.H5(
+            str(sel.get("title", "Study")),
+            style={
+                "marginBottom": "10px", "paddingRight": "30px",
+                "fontWeight": "600", "fontSize": "15px", "color": "#1f2937",
+                "display": "-webkit-box", "WebkitLineClamp": 3,
+                "WebkitBoxOrient": "vertical", "overflow": "hidden",
+            },
+        ),
+        # headline metric
+        html.Div(
+            [
+                html.Span(["Degradation rate"] + ([html.Span(" ⓘ", style={"color": "#9ca3af", "fontWeight": "400"})]
+                                                   if _detail("rate", sel) else []), style={
+                    "fontSize": "12px", "color": "#5b6b7a", "fontWeight": "600"}),
+                html.Span(f'{sel["rate"]:.2f} %/year', style={
+                    "fontSize": "20px", "fontWeight": "700", "color": "#0a539c"}),
+            ] + ([html.Div(_detail("rate", sel), className="fd-tip")] if _detail("rate", sel) else []),
+            className="fd-row has-tip" if _detail("rate", sel) else None,
+            style={"display": "flex", "flexDirection": "column", "gap": "1px",
+                   "padding": "10px 12px", "marginBottom": "8px",
+                   "background": "rgba(255,255,255,0.55)", "borderRadius": "10px"},
+        ),
+        # key fields; hover a row for its detail (raw text from the paper etc.)
+        html.Div("hover a field marked ⓘ for details", style={"fontSize": "11px", "color": "#9ca3af", "margin": "2px 0 2px"}),
+        _detail_row("Year", year_display),
+        _detail_row("Type", sel.get("document type", "N/A")),
+        _detail_row("Country", sel.get("country", "N/A"), detail=_detail("location", sel)),
+        _detail_row("Climate zone", _pvcz_value(sel), detail=_pvcz_detail(sel)),
+        _detail_row("PV tech", sel.get("pv tech", "N/A"), detail=_detail("tech", sel)),
+        _detail_row("Duration", f'{_fmt(sel.get("duration"))} years', detail=_detail("duration", sel)),
+        _detail_row("System capacity", cap_kw, detail=_detail("capacity", sel)),
+        _detail_row("Mounting", _fmt(sel.get("mounting_detail") or sel.get("mounting")), detail=_detail("mounting", sel)),
+        _detail_row("Faults (causal)", ", ".join(sorted(sel.get("_faults_causal") or [])) or "None reported"),
+        _detail_row("Faults (observed)",
+                    ", ".join(sorted((sel.get("_faults_observed") or set()) - (sel.get("_faults_causal") or set())))
+                    or "None reported"),
+        _detail_row("DOI", doi, is_link=True, href=f"https://doi.org/{doi}"),
+        _detail_row("Note", sel.get("note", "N/A")),
+    ]
+
+
 @app.callback(
     Output('field-map-detail', 'children'),
     Output('field-map-detail', 'style'),
@@ -2055,75 +1967,7 @@ def display_click_data(clickData, close_clicks, tech_filter, climate_filter,
         return placeholder, MAP_DETAIL_HIDDEN
     sel = match.iloc[0]
 
-    doi = sel['doi']
-    try:
-        cap_kw = f'{sel["system capacity"] / 1000:g} kW'
-    except (TypeError, ValueError):
-        cap_kw = "Not reported"
-
-    # publish year is stored as a float (e.g. 2020.0) — show it as an integer
-    try:
-        year_display = str(int(float(sel.get("publish year"))))
-    except (TypeError, ValueError):
-        year_display = "N/A"
-
-    children = [
-        # close button (matches pathway page)
-        html.Button(
-            "✕",
-            id="field-map-close-btn",
-            n_clicks=0,
-            style={
-                "position": "absolute", "top": "12px", "right": "12px",
-                "background": "rgba(255,255,255,0.7)",
-                "border": "1px solid rgba(0,0,0,0.12)",
-                "borderRadius": "50%", "width": "26px", "height": "26px",
-                "fontSize": "12px", "color": "#6b7280", "cursor": "pointer",
-                "display": "flex", "alignItems": "center",
-                "justifyContent": "center", "padding": "0",
-                "lineHeight": "1", "zIndex": 1000,
-            },
-        ),
-        html.P("DEGRADATION DATA POINT", style={
-            "fontSize": "11px", "fontWeight": "700", "letterSpacing": "1.3px",
-            "color": "#9ca3af", "margin": "0 0 4px 0",
-        }),
-        html.H5(
-            str(sel.get("title", "Study")),
-            style={
-                "marginBottom": "10px", "paddingRight": "30px",
-                "fontWeight": "600", "fontSize": "15px", "color": "#1f2937",
-                "display": "-webkit-box", "WebkitLineClamp": 3,
-                "WebkitBoxOrient": "vertical", "overflow": "hidden",
-            },
-        ),
-        # headline metric
-        html.Div(
-            [
-                html.Span(["Degradation rate"] + ([html.Span(" ⓘ", style={"color": "#9ca3af", "fontWeight": "400"})]
-                                                   if _detail("rate", sel) else []), style={
-                    "fontSize": "12px", "color": "#5b6b7a", "fontWeight": "600"}),
-                html.Span(f'{sel["rate"]:.2f} %/year', style={
-                    "fontSize": "20px", "fontWeight": "700", "color": "#0a539c"}),
-            ] + ([html.Div(_detail("rate", sel), className="fd-tip")] if _detail("rate", sel) else []),
-            className="fd-row has-tip" if _detail("rate", sel) else None,
-            style={"display": "flex", "flexDirection": "column", "gap": "1px",
-                   "padding": "10px 12px", "marginBottom": "8px",
-                   "background": "rgba(255,255,255,0.55)", "borderRadius": "10px"},
-        ),
-        # key fields; hover a row for its detail (raw text from the paper etc.)
-        html.Div("hover a field marked ⓘ for details", style={"fontSize": "11px", "color": "#9ca3af", "margin": "2px 0 2px"}),
-        _detail_row("Year", year_display),
-        _detail_row("Type", sel.get("document type", "N/A")),
-        _detail_row("Country", sel.get("country", "N/A"), detail=_detail("location", sel)),
-        _detail_row("Climate zone", sel.get("PV zone", "N/A"), detail=_detail("climate", sel)),
-        _detail_row("PV tech", sel.get("pv tech", "N/A"), detail=_detail("tech", sel)),
-        _detail_row("Duration", f'{_fmt(sel.get("duration"))} years', detail=_detail("duration", sel)),
-        _detail_row("System capacity", cap_kw, detail=_detail("capacity", sel)),
-        _detail_row("Mounting", _fmt(sel.get("mounting_detail") or sel.get("mounting")), detail=_detail("mounting", sel)),
-        _detail_row("DOI", doi, is_link=True, href=f"https://doi.org/{doi}"),
-        _detail_row("Note", sel.get("note", "N/A")),
-    ]
+    children = [_close_button("field-map-close-btn")] + _record_detail_body(sel)
 
     style = dict(MAP_DETAIL_STYLE)
     style["display"] = "block"
@@ -2131,71 +1975,82 @@ def display_click_data(clickData, close_clicks, tech_filter, climate_filter,
 
 @app.callback(
     Output('location-map', 'figure'),
-    [Input('lat-input', 'value'),
-     Input('lon-input', 'value'),
-     Input('radius-input', 'value')]
+    Input('radius-run-btn', 'n_clicks'),
+    [State('lat-input', 'value'),
+     State('lon-input', 'value'),
+     State('radius-input', 'value')]
 )
-def make_map(lat, lon, radius_miles):
+def make_map(_n_clicks, lat, lon, radius_miles):
     df = globals()["df"].dropna(subset=["latitude", "longitude"])   # radius search needs coordinates
-    # --- Step 1: Boolean mask for points inside the radius ---
-    inside_mask = df.apply(
-        lambda row: distance(
-            (lat, lon), (row['latitude'], row['longitude'])
-        ).miles <= radius_miles,
-        axis=1
-    )
+    searched = None not in (lat, lon, radius_miles)     # also on page load (default: Berkeley)
+    if lat is None or lon is None:
+        lat, lon = 37.8716, -122.2727
+    if radius_miles is None:
+        radius_miles = 100
+    # --- Step 1: Boolean mask for points inside the radius (none before Search is pressed) ---
+    if searched:
+        inside_mask = df.apply(
+            lambda row: distance(
+                (lat, lon), (row['latitude'], row['longitude'])
+            ).miles <= radius_miles,
+            axis=1
+        )
+    else:
+        inside_mask = pd.Series(False, index=df.index)
 
     df_inside = df[inside_mask]
     df_outside = df[~inside_mask]
 
-    # --- Step 2: Create figure manually with 2 scattermap traces ---
+    # --- Step 2: one marker per site (records at the same coordinates grouped;
+    # hover gives the count). Same translucent white rim as the main map, drawn in
+    # non-overlapping layers so every marker keeps its rim. ---
+    def _sites(d):
+        if d.empty:
+            return pd.DataFrame(columns=["latitude", "longitude", "hover"])
+        out = d.groupby(["latitude", "longitude"]).agg(
+            n=("rate", "size"), med=("rate", "median"),
+            country=("country", "first"), papers=("eid", "nunique")).reset_index()
+        out["hover"] = [f"<b>{int(n)} record{'s' if n > 1 else ''}</b> ({int(p)} paper{'s' if p > 1 else ''})<br>"
+                        f"Median rate: {m:.2f} %/yr<br>Country: {c}"
+                        for n, p, m, c in zip(out.n, out.papers, out.med, out.country)]
+        return out
+
+    _zoom = 6 if radius_miles is None else max(1, min(8 - math.log(radius_miles * 0.7 / 10, 2), 12))
+    _sep = MAP_RIM_SIZE / (256 * 2 ** _zoom / 360)          # marker footprint in degrees at this zoom
     fig = go.Figure()
+    for sites, color, size in [(_sites(df_outside), "#b8bec6", MAP_POINT_SIZE - 4),
+                               (_sites(df_inside), "#1f78c8", MAP_POINT_SIZE)]:
+        if sites.empty:
+            continue
+        lay = _overlap_layers(sites["latitude"].to_numpy(float), sites["longitude"].to_numpy(float), _sep)
+        for k in sorted(set(lay)):
+            sub = sites[lay == k]
+            fig.add_trace(go.Scattermap(lat=sub["latitude"], lon=sub["longitude"], mode="markers",
+                                        marker=dict(size=size + (MAP_RIM_SIZE - MAP_POINT_SIZE), color=MAP_RIM_COLOR),
+                                        hoverinfo="skip", showlegend=False))
+            fig.add_trace(go.Scattermap(lat=sub["latitude"].astype(float).tolist(),
+                                        lon=sub["longitude"].astype(float).tolist(), mode="markers",
+                                        marker=dict(size=size, color=color, opacity=0.92),
+                                        customdata=sub[["latitude", "longitude"]].astype(float).values.tolist(),
+                                        hovertext=sub["hover"], hoverinfo="text", showlegend=False))
 
-    # Outside points (grey)
-    fig.add_trace(go.Scattermap(
-        lat=df_outside['latitude'],
-        lon=df_outside['longitude'],
-        mode='markers',
-        marker=dict(size=10, color='lightgrey'),
-        text=df_outside.apply(lambda r: f"Rate: {r['rate']}<br>Year: {r['publish year']}<br>"
-                                       f"Country: {r['country']}<br>Paper ID: {r['paper id']}<br>"
-                                       f"Duration: {r['duration']}<br>"f"PV tech: {r['pv tech']}<br>"
-                                       f"PV zone: {r['PV zone']}", axis=1),
-        hoverinfo='text',
-        showlegend=False
-    ))
-
-    # Inside points (red, with hover info)
-    fig.add_trace(go.Scattermap(
-        lat=df_inside['latitude'],
-        lon=df_inside['longitude'],
-        mode='markers',
-        marker=dict(size=20, color='#00B0F0'),
-        text=df_inside.apply(lambda r: f"Rate: {r['rate']}<br>Year: {r['publish year']}<br>"
-                                       f"Country: {r['country']}<br>Paper ID: {r['paper id']}<br>"
-                                       f"Duration: {r['duration']}<br>"f"PV tech: {r['pv tech']}<br>"
-                                       f"PV zone: {r['PV zone']}", axis=1),
-        hoverinfo='text',
-        showlegend=False,
-        opacity=0.6 
-    ))
-
-    # --- Step 3: Circle around center ---
+    # --- Step 3: Circle around center (only after Search) ---
     circle_lats, circle_lons = [], []
-    for bearing in range(0, 361, 5):  # 5° steps
+    for bearing in (range(0, 361, 5) if searched else []):  # 5° steps
         dest = distance(miles=radius_miles).destination((lat, lon), bearing)
         circle_lats.append(dest.latitude)
         circle_lons.append(dest.longitude)
 
-    fig.add_trace(go.Scattermap(
-        lat=circle_lats,
-        lon=circle_lons,
-        mode='lines',
-        line=dict(width=2, color='#0070C0'),
-        fill='toself',
-        fillcolor='rgba(0,112,192,0.1)',
-        showlegend=False
-    ))
+    if searched:
+        fig.add_trace(go.Scattermap(
+            lat=circle_lats,
+            lon=circle_lons,
+            mode='lines',
+            line=dict(width=2, color='#0070C0'),
+            fill='toself',
+            fillcolor='rgba(0,112,192,0.1)',
+            showlegend=False
+        ))
 
     # --- Step 4: Update layout ---
     if radius_miles is None:
@@ -2221,11 +2076,12 @@ def make_map(lat, lon, radius_miles):
 
 @app.callback(
     Output('pie-charts-container', 'children'),
-    [Input('lat-input', 'value'),
-     Input('lon-input', 'value'),
-     Input('radius-input', 'value')]
+    Input('radius-run-btn', 'n_clicks'),
+    [State('lat-input', 'value'),
+     State('lon-input', 'value'),
+     State('radius-input', 'value')]
 )
-def update_pie_charts(lat, lon, radius_miles):
+def update_pie_charts(_n_clicks, lat, lon, radius_miles):
     df = globals()["df"].dropna(subset=["latitude", "longitude"])   # radius search needs coordinates
     if lat is None or lon is None or radius_miles is None:
         return html.P("No location selected.", style={'fontStyle': 'italic'})
@@ -2262,23 +2118,23 @@ def update_pie_charts(lat, lon, radius_miles):
     # --- Pie chart 1: PV tech ---
     if not df_inside['pv tech'].dropna().empty:
         fig1 = px.pie(df_inside, names='pv tech',
-                      color_discrete_sequence=px.colors.sequential.GnBu_r)
+                      color_discrete_sequence=RADIUS_COLORS)
         fig1.update_layout(margin=dict(l=20, r=20, t=20, b=10), height=240)
         tiles_row1.append(_chart_tile(
             "PV Technologies",
             dcc.Graph(figure=fig1, config={"displayModeBar": False}),
-            subtitle=f"{n_points} sites in radius",
         ))
 
     # --- Pie chart 2: PV climate zone ---
-    if not df_inside['PV zone'].dropna().empty:
-        fig2 = px.pie(df_inside, names='PV zone',
-                      color_discrete_sequence=px.colors.sequential.GnBu_r)
+    if not df_inside['pvcz_label'].dropna().empty:
+        _z = df_inside['pvcz_label'].dropna().value_counts().sort_index()
+        fig2 = px.pie(names=_z.index, values=_z.values,
+                      color_discrete_sequence=RADIUS_COLORS)
+        fig2.update_traces(sort=False)
         fig2.update_layout(margin=dict(l=20, r=20, t=20, b=10), height=240)
         tiles_row1.append(_chart_tile(
             "PV Climate Zones",
             dcc.Graph(figure=fig2, config={"displayModeBar": False}),
-            subtitle="Köppen-style zones",
         ))
 
     # --- Pie chart 3: Faults (top 8) ---
@@ -2293,12 +2149,11 @@ def update_pie_charts(lat, lon, radius_miles):
             top_faults = fault_counts.most_common(8)
             fault_df = pd.DataFrame(top_faults, columns=['Fault', 'Count'])
             fig3 = px.pie(fault_df, names='Fault', values='Count',
-                          color_discrete_sequence=px.colors.sequential.GnBu_r)
+                          color_discrete_sequence=RADIUS_COLORS)
             fig3.update_layout(margin=dict(l=20, r=20, t=20, b=10), height=240)
             tiles_row2.append(_chart_tile(
                 "Faults",
                 dcc.Graph(figure=fig3, config={"displayModeBar": False}),
-                subtitle="Top 8 reported issues",
             ))
 
     # --- Box plot: degradation rate per PV tech ---
@@ -2307,7 +2162,7 @@ def update_pie_charts(lat, lon, radius_miles):
             df_inside,
             x='pv tech', y='rate',
             color='pv tech',
-            color_discrete_sequence=px.colors.sequential.GnBu_r,
+            color_discrete_sequence=RADIUS_COLORS,
             labels={"pv tech": "PV technology", "rate": "Rd (%/year)"},
         )
         fig4.update_layout(margin=dict(l=20, r=20, t=20, b=10),
@@ -2337,6 +2192,74 @@ def update_pie_charts(lat, lon, radius_miles):
             )
         )
     return html.Div(children)
+
+
+@app.callback(
+    Output('loc-map-detail', 'children'),
+    Output('loc-map-detail', 'style'),
+    Input('location-map', 'clickData'),
+    Input('loc-map-close-btn', 'n_clicks'),
+    Input('radius-run-btn', 'n_clicks'),
+    prevent_initial_call=True,
+)
+def show_loc_detail(clickData, _close, _run):
+    placeholder = [html.Button(id="loc-map-close-btn", n_clicks=0, style={"display": "none"})]
+    if ctx.triggered_id != 'location-map' or not clickData:
+        return placeholder, LOC_DETAIL_HIDDEN
+    pt = clickData['points'][0]
+    cd = pt.get('customdata')
+    if cd and len(cd) >= 2:
+        la, lo = float(cd[0]), float(cd[1])
+    elif pt.get('lat') is not None and pt.get('lon') is not None:
+        la, lo = float(pt['lat']), float(pt['lon'])
+    else:
+        return placeholder, LOC_DETAIL_HIDDEN
+    recs = df[np.isclose(df['latitude'], la) & np.isclose(df['longitude'], lo)]
+    if recs.empty:
+        return placeholder, LOC_DETAIL_HIDDEN
+    children = [_close_button("loc-map-close-btn")]
+    if len(recs) == 1:
+        children += _record_detail_body(recs.iloc[0])
+        return children, LOC_DETAIL_STYLE
+    # several records at one site: one button per record, showing one record at a time
+    children.append(html.Div(f"{len(recs)} records at this site — pick one:",
+                             style={"fontSize": "12px", "fontWeight": "700", "color": "#0a539c",
+                                    "marginBottom": "6px", "paddingRight": "34px"}))
+    tabs = []
+    for i, (_, sel) in enumerate(recs.iterrows()):
+        try:
+            lab = f"{i + 1} · {float(sel['rate']):.2f}"
+        except (TypeError, ValueError):
+            lab = str(i + 1)
+        tabs.append(dbc.Tab(html.Div(_record_detail_body(sel), style={"paddingTop": "10px"}),
+                            label=lab, tab_id=f"rec-{i}",
+                            label_style={"padding": "4px 10px", "fontSize": "12px", "fontWeight": "600",
+                                         "borderRadius": "999px", "marginRight": "6px", "marginBottom": "4px",
+                                         "border": "1px solid rgba(10,83,156,0.25)", "color": "#0a539c"},
+                            active_label_style={"backgroundColor": "#0a539c", "color": "white",
+                                                "borderColor": "#0a539c"}))
+    children.append(dbc.Tabs(tabs, active_tab="rec-0", style={"borderBottom": "none", "flexWrap": "wrap",
+                                                               "paddingRight": "34px"}))
+    return children, LOC_DETAIL_STYLE
+
+
+@app.callback(
+    Output('radius-count', 'children'),
+    Input('radius-run-btn', 'n_clicks'),
+    [State('lat-input', 'value'),
+     State('lon-input', 'value'),
+     State('radius-input', 'value')]
+)
+def update_radius_count(_n_clicks, lat, lon, radius_miles):
+    if lat is None or lon is None or radius_miles is None:
+        return ""
+    d = df.dropna(subset=["latitude", "longitude"])
+    inside = d[[distance((lat, lon), (a, b)).miles <= radius_miles
+                for a, b in zip(d['latitude'], d['longitude'])]]
+    n, p = len(inside), inside['eid'].nunique()
+    sites = inside[['latitude', 'longitude']].drop_duplicates().shape[0]
+    return (f"Within {radius_miles:g} miles: {n} record{'s' if n != 1 else ''} · "
+            f"{p} paper{'s' if p != 1 else ''} · {sites} site{'s' if sites != 1 else ''}")
 
 
 # ─────────────────────────────────────────────────────────────────────

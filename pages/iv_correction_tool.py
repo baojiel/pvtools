@@ -426,7 +426,7 @@ layout = dbc.Container([
                                  """),
                     html.P(''),
                     html.A('Download example file',
-                        href='https://github.com/lbj2011/IVcorrection/blob/main/examples/data/example.csv'
+                        href='https://github.com/baojiel/IVcorrection/blob/main/examples/data/example.csv'
                         ),
 
                     dcc.Upload(
@@ -478,7 +478,7 @@ layout = dbc.Container([
             html.Div([
                 dcc.Markdown("""If you would like to run the calculation as a 
                 python program, please visit the [github page for ivcorrection]( 
-                https://github.com/lbj2011/IVcorrection) 
+                https://github.com/baojiel/IVcorrection) 
 
                 """)
 

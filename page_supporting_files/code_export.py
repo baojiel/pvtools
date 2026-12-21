@@ -338,7 +338,7 @@ def build_draft_script(cfg, helpers="full"):
         methods         list of methods to compute, e.g. ["YOY"] or ["YOY","LR"]
         filter_params   dict(gamma, irr_thresh, power_ratio, iqr, norm_lower, norm_upper_pct)
         filters         (advanced) list of enabled filter keys
-        clearsky        (advanced) dict(csi_threshold, day_fraction, latitude, longitude, tilt, azimuth)
+        clearsky        (advanced) dict(csi_threshold, latitude, longitude, tilt, azimuth)
         method_params   dict(yoy_window, hw_period, arima_p, arima_d, arima_q, arima_s)
         pvpro_kwargs    dict for compute_pvpro (PVPRO only)
         expected        {method: rate %/yr} the app showed (documented in the header)
@@ -372,6 +372,11 @@ def build_draft_script(cfg, helpers="full"):
         names.append("low_irra_power_filter")
     if "outlier" in enabled:
         names.append("identify_outliers_iqr")
+    extra = cfg.get("extra_filters") or None
+    if extra:
+        names.append("apply_extra_filters")
+        if extra.get("min_sun_elevation") is not None:
+            names.append("sun_elevation")
     if pvpro:
         names += ["compute_pvpro", "plot_pvpro"]
     else:
@@ -415,16 +420,21 @@ def build_draft_script(cfg, helpers="full"):
                 f"DOWNSIZE_FACTOR = {_lit(cfg.get('downsize_factor'))}   "
                 "# average this many consecutive readings into one (None = off)",
                 _dict_literal("FILTER_PARAMS", fp, _FILTER_PARAM_NOTES)]
+    if extra:
+        settings.append(_dict_literal("EXTRA_FILTERS", extra, {
+            "snow_days": "suspected snow / frost days (rules + AI)",
+            "min_sun_elevation": "deg; readings with the sun lower are dropped",
+            "latitude": "deg, from the site coordinates or the day length",
+            "solar_noon_h": "solar noon on the aligned clock (h)",
+            "fault_periods": "excluded outages that recover (rules + AI)"}))
     if advanced:
         settings.append("ENABLED_FILTERS = [" + ", ".join(_lit(x) for x in sorted(enabled)) + "]")
     if "clearsky" in enabled and advanced:
         settings.append(_dict_literal("CLEAR_SKY", {
             "csi_threshold": cs.get("csi_threshold") if cs.get("csi_threshold") is not None else 0.15,
-            "day_fraction": cs.get("day_fraction") if cs.get("day_fraction") is not None else 0.5,
             **({k: cs.get(k) for k in ("latitude", "longitude", "tilt", "azimuth")}
                if modelled_cs else {})},
             {"csi_threshold": "a reading is clear when measured / clear-sky is within this of 1",
-             "day_fraction": "share of a day's readings that must be clear",
              "tilt": "degrees (None = fitted from the data)",
              "azimuth": "degrees (None = fitted from the data)"}))
     settings.append("METHODS = [" + ", ".join(_lit(m) for m in methods) + "]")
@@ -501,13 +511,13 @@ def build_draft_script(cfg, helpers="full"):
                         '        power_key=MAPPING.get("DC Power"))')
         else:
             ref_call = '    reference, how = empirical_clear_sky_reference(df, irr)'
-        cs_args = ('csi_threshold=CLEAR_SKY["csi_threshold"], day_fraction=CLEAR_SKY["day_fraction"], '
+        cs_args = ('csi_threshold=CLEAR_SKY["csi_threshold"], '
                    if advanced else '')
         if advanced:
             f += [ref_call,
                   f'    clear_kept, _, cs_info = clear_sky_filter(df, irr, reference, how, {cs_args}return_info=True)',
                   '    clear_ok = df.index.isin(clear_kept)',
-                  '    print(f"clear sky: {cs_info[\'n_clear_days\']} of {cs_info[\'n_days\']} days clear ({how})")']
+                  '    print(f"clear sky: {cs_info[\'n_clear_points\']} of {cs_info[\'n_daytime_points\']} daytime readings clear ({how})")']
         else:
             f += ['    # Simple mode skips a filter that would remove every remaining reading.',
                   '    keep_mask = np.ones(len(df), dtype=bool)',
@@ -517,7 +527,7 @@ def build_draft_script(cfg, helpers="full"):
                   '        clear_ok = np.asarray(df.index.isin(clear_kept), dtype=bool)',
                   '        if clear_ok.sum() > 0:',
                   '            keep_mask = clear_ok',
-                  '        print(f"clear sky: {cs_info[\'n_clear_days\']} of {cs_info[\'n_days\']} days clear")',
+                  '        print(f"clear sky: {cs_info[\'n_clear_points\']} of {cs_info[\'n_daytime_points\']} daytime readings clear")',
                   '    except Exception as e:',
                   '        print(f"clear-sky filter skipped ({type(e).__name__})")']
     f += ['    df = normalize(df, MAPPING, gamma=FILTER_PARAMS["gamma"])']
@@ -546,6 +556,9 @@ def build_draft_script(cfg, helpers="full"):
               '    candidate = keep_mask & np.asarray(df.index.isin(ok), dtype=bool)',
               '    if candidate.sum() > 0 or keep_mask.sum() == 0:',
               '        keep_mask = candidate']
+    if extra:
+        f += ['    # Extra filters PV-Copilot chose for this record (rules + AI), as fixed decisions.',
+              '    keep_mask = apply_extra_filters(df, keep_mask, EXTRA_FILTERS)']
     f += ['    return df, df.loc[df.index[keep_mask]]']
     filters = "\n".join(f) + "\n"
 
@@ -647,6 +660,113 @@ def build_draft_script(cfg, helpers="full"):
     return splice_helpers(body, helper_code, imports)
 
 
+def build_sdt_script(cfg):
+    """Script for a power-only run (Solar Data Tools loss factor analysis).
+    Same loading and preparation as build_draft_script, then SDT on the power
+    column only.  cfg: data_file, mapping, downsize_factor, expected, sdt
+    (dict with seed)."""
+    import page_supporting_files.export_lib as EL
+    import page_supporting_files.sdt_utils as SU
+
+    names = ["coerce_numeric_columns", "fix_temperature_units", "drop_duplicate_timestamps"]
+    if cfg.get("downsize_factor"):
+        names.append("downsize_block_mean")
+    imports, blocks = extract_functions([(EL, n) for n in names], with_lines=True)
+    s_imports, s_blocks = extract_functions(
+        [(SU, n) for n in ("sdt_pipeline", "sdt_loss_factor", "sdt_prepare", "_patch_cvxpy")],
+        with_lines=True)
+    imports = list(imports) + list(s_imports) + [("import", "warnings", None, None),
+                                                 ("import", "numpy", None, "np"),
+                                                 ("import", "pandas", None, "pd")]
+    blocks = list(blocks) + list(s_blocks)
+    exp = cfg.get("expected") or {}
+    mapping = cfg.get("mapping") or {}
+    header = textwrap.dedent(f'''\
+        """
+        PV-Copilot analysis script (power only, Solar Data Tools)
+
+        Reproduces the power-only degradation analysis PV-Copilot ran on {cfg.get("data_file") or "your data"}.
+        Only the power column is used: daily energy is decomposed by Solar Data Tools'
+        loss factor analysis into baseline, degradation, soiling, capacity-change and
+        weather terms, and the rate is the median year-on-year change of the
+        degradation term ({SU.SDT_REFERENCE}).
+        Without irradiance the rate might be less accurate than with PV-Copilot's
+        irradiance-based pipeline.
+        Result shown in the app: {", ".join(f"{_METHOD_LABELS.get(m, m)} {r:+.2f} %/yr" for m, r in exp.items()) or "n/a"}
+        Requires: pandas, numpy, scipy, cvxpy, clarabel, solar-data-tools (>= 2.1)
+        Run it with the data file next to it:  python this_script.py
+        """''')
+    settings = "\n".join([
+        banner("Settings"),
+        f"DATA_FILE = {_lit(cfg.get('data_file') or 'data.csv')}",
+        _dict_literal("MAPPING", mapping,
+                      {"Time": "'__index__' = the file's index holds the timestamps"}
+                      if mapping.get("Time") == "__index__" else {}),
+        f"DOWNSIZE_FACTOR = {_lit(cfg.get('downsize_factor'))}   "
+        "# average this many consecutive readings into one (None = off)",
+        "SHOW_PLOTS = True   # open the figure in a browser at the end",
+    ])
+    loader = banner("Pipeline") + "\n" + textwrap.dedent('''\
+        def load_data(path):
+            """Read the data file and put the timestamps on the index."""
+            time_col = MAPPING.get("Time")
+            if path.endswith(".parquet"):
+                df = pd.read_parquet(path)
+            elif path.endswith((".xls", ".xlsx")):
+                df = pd.read_excel(path)
+            else:
+                df = pd.read_csv(path, index_col=0 if time_col in (None, "__index__") else None)
+            if time_col and time_col != "__index__" and time_col in df.columns:
+                df[time_col] = pd.to_datetime(df[time_col], errors="coerce")
+                df = df.dropna(subset=[time_col]).set_index(time_col)
+            df.index = pd.to_datetime(df.index)
+            return df
+
+
+        def prepare(df):
+            """Numeric columns, temperature units, duplicate timestamps."""
+            df = coerce_numeric_columns(df, MAPPING)
+            df, notes = fix_temperature_units(df, MAPPING)
+            df, note = drop_duplicate_timestamps(df, MAPPING)
+            for n in notes + ([note] if note else []):
+                print("note:", n)
+        ''')
+    if cfg.get("downsize_factor"):
+        loader += "    df = downsize_block_mean(df, DOWNSIZE_FACTOR)\n"
+    loader += "    return df\n"
+    main = banner("Run") + "\n" + textwrap.dedent('''\
+        def main():
+            """Load the data, run Solar Data Tools on the power column, report."""
+            df = prepare(load_data(DATA_FILE))
+            dh, summary = sdt_pipeline(df, MAPPING["DC Power"])
+            print("Solar Data Tools pipeline:", summary)
+            res = sdt_loss_factor(dh)   # one fit at Solar Data Tools' default settings
+            print(f"SDT: {res['rate']:+.3f} %/yr")
+            if SHOW_PLOTS:
+                import plotly.graph_objects as go
+                days = pd.to_datetime(res["dates"])
+                soil = np.asarray(res["soiling"], float)
+                model = np.asarray(res["model_no_weather_kwh"], float) / np.where(soil > 0, soil, 1.0)
+                fig = go.Figure()
+                fig.add_scatter(x=days, y=res["energy_kwh"], mode="markers", marker_size=4,
+                                name="Daily energy (kWh)")
+                fig.add_scatter(x=days, y=model, name="SDT model, seasonal x degradation")
+                fig.update_layout(title=f"Solar Data Tools, power only ({res['rate']:+.2f} %/yr)",
+                                  yaxis_title="Daily energy (kWh)")
+                fig.show()
+            return {"SDT": float(res["rate"])}
+
+
+        if __name__ == "__main__":
+            results = main()
+        ''')
+    body = header + "\n\n" + "\n\n\n".join([settings, loader, main])
+    helper_code = (banner("PV-Copilot helper functions") + "\n"
+                   "# PV-Copilot's own code, called by the pipeline above.\n\n"
+                   + "\n\n\n".join(b[2] for b in blocks) + "\n")
+    return splice_helpers(body, helper_code, imports)
+
+
 def splice_helpers(code, helper_code, helper_imports=()):
     """Assemble the final script from `code` (the pipeline — written by the
     LLM or by build_draft_script) and PV-Copilot's helper functions:
@@ -716,7 +836,7 @@ _ALLOWED_IMPORT_ROOTS = {
     "pandas", "numpy", "scipy", "rdtools", "pvlib", "pvanalytics", "statsmodels",
     "sklearn", "plotly", "warnings", "math", "inspect", "re", "datetime", "json",
     "collections", "itertools", "functools", "typing", "dataclasses", "__future__",
-    "copy", "textwrap", "numbers", "statistics",
+    "copy", "textwrap", "numbers", "statistics", "time", "solardatatools", "cvxpy",
 }
 _FORBIDDEN_CALLS = {"eval", "exec", "compile", "__import__", "open", "input", "breakpoint",
                     "globals", "locals", "vars", "setattr", "delattr", "exit", "quit"}
@@ -793,13 +913,21 @@ print("__PVC_RESULTS__" + json.dumps({str(k): _f(v) for k, v in res.items()}))
 '''
 
 
-def _limit_resources():                      # pragma: no cover (child process)
+def _limit_resources(cpu_s=RUN_TIMEOUT_S):   # pragma: no cover (child process)
     try:
         import resource
         resource.setrlimit(resource.RLIMIT_AS, (6 * 1024 ** 3, 6 * 1024 ** 3))
-        resource.setrlimit(resource.RLIMIT_CPU, (RUN_TIMEOUT_S + 20, RUN_TIMEOUT_S + 20))
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_s + 20, cpu_s + 20))
     except Exception:
         pass
+
+
+SDT_RUN_TIMEOUT_S = 900        # Solar Data Tools' Monte Carlo can take several minutes
+
+
+def _timeout_for(code):
+    """Solar Data Tools scripts get a longer limit than the rest."""
+    return SDT_RUN_TIMEOUT_S if "sdt_loss_factor" in (code or "") else RUN_TIMEOUT_S
 
 
 def run_script(code, df_input, timeout=RUN_TIMEOUT_S, full=False):
@@ -838,7 +966,8 @@ def run_script(code, df_input, timeout=RUN_TIMEOUT_S, full=False):
             proc = subprocess.run([sys.executable, "-E", harness_path, script_path, figs_path],
                                   cwd=tmp, env=env, capture_output=True, text=True,
                                   timeout=timeout,
-                                  preexec_fn=_limit_resources if os.name == "posix" else None)
+                                  preexec_fn=((lambda: _limit_resources(2 * timeout))
+                                              if os.name == "posix" else None))
         except subprocess.TimeoutExpired as e:
             out = e.stdout.decode(errors="ignore") if isinstance(e.stdout, bytes) else (e.stdout or "")
             extra["stdout"] = out.replace(data_path, "DATA_FILE")[-6000:]
@@ -937,7 +1066,7 @@ def _extract_code(text):
 
 def tidy_with_llm(code, repair_note=None, timeout=150, stubs=""):
     """Return the LLM's rewrite of `code` (raises on API errors)."""
-    from page_supporting_files.analysis_utils import client, LLM_MODEL
+    from page_supporting_files.analysis_utils import fast_create, FAST_MODEL
     repair = ""
     if repair_note:
         repair = ("A previous rewrite of this script FAILED verification:\n"
@@ -946,14 +1075,10 @@ def tidy_with_llm(code, repair_note=None, timeout=150, stubs=""):
     msgs = [{"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": _USER_PROMPT.format(
                 code=code, repair=repair, stubs=stubs or "(none)")}]
-    api = client.with_options(timeout=timeout).chat.completions
-    try:
-        # A rewrite needs little deliberation; low effort keeps it fast.
-        resp = api.create(model=LLM_MODEL, messages=msgs, reasoning_effort="low")
-    except Exception as e:
-        if "reasoning" not in str(e).lower():
-            raise
-        resp = api.create(model=LLM_MODEL, messages=msgs)
+    # A rewrite needs little deliberation; low effort keeps it fast (GPT only).
+    extra = {} if FAST_MODEL.startswith("claude") else {"reasoning_effort": "low"}
+    resp = fast_create(msgs, where="Code export rewrite", timeout=timeout,
+                       max_tokens=16000, **extra)
     return _extract_code(resp.choices[0].message.content)
 
 
@@ -961,7 +1086,7 @@ def tidy_with_llm(code, repair_note=None, timeout=150, stubs=""):
 # 5. The whole thing
 # =============================================================================
 _METHOD_LABELS = {"YOY": "YoY", "LR": "LR", "CSD": "CSD", "HW": "Holt-Winters",
-                  "ARIMA": "ARIMA", "PVPRO": "PVPRO"}
+                  "ARIMA": "ARIMA", "PVPRO": "PVPRO", "SDT": "Solar Data Tools"}
 
 
 def _rate_text(expected):
@@ -1001,21 +1126,27 @@ def generate_script(cfg, progress=None, use_llm=True):
     expected = {k: v for k, v in (cfg.get("expected") or {}).items() if v is not None}
     notes = []
     _p("Collecting the settings of your run")
+    if list(cfg.get("methods") or []) == ["SDT"]:
+        # Power-only Solar Data Tools run: a short, fixed script built from the
+        # app's own sdt_utils functions; no LLM rewrite is needed.
+        code = build_sdt_script(cfg)
+        return dict(code=code, source="draft", draft=code, expected=expected,
+                    notes=notes, secs=time.perf_counter() - t0)
     draft = build_draft_script(cfg)
     body, helper_code, helper_imports, stubs = build_draft_script(cfg, helpers="split")
     code, source = draft, "draft"
     if use_llm:
         repair = None
         for attempt in (1, 2):
-            _p("AI is writing the script" if attempt == 1
-               else "AI is fixing a problem in its script")
+            _p("PV-Copilot is writing the script" if attempt == 1
+               else "PV-Copilot is fixing a problem in the script")
             try:
                 ai_body = tidy_with_llm(body, repair_note=repair, stubs=stubs)
             except Exception as e:
-                notes.append(f"AI rewrite unavailable ({type(e).__name__}); showing the "
+                notes.append(f"PV-Copilot rewrite unavailable ({type(e).__name__}); showing the "
                              "script assembled from PV-Copilot's functions.")
                 break
-            _p("Checking the AI script is safe to run")
+            _p("Checking the script is safe to run")
             try:
                 ai_code = splice_helpers(ai_body, helper_code, helper_imports)
             except SyntaxError as e:
@@ -1028,7 +1159,7 @@ def generate_script(cfg, progress=None, use_llm=True):
                 break
             repair = "It was rejected before running: " + "; ".join(problems[:6])
         else:
-            notes.append("The AI script didn't pass the safety check after a retry "
+            notes.append("The generated script didn't pass the safety check after a retry "
                          "(" + "; ".join(problems[:3]) + "); showing the assembled script.")
     return dict(code=code, source=source, draft=draft, expected=expected,
                 notes=notes, secs=time.perf_counter() - t0)
@@ -1047,7 +1178,7 @@ def verify_script(code, df_input, expected, progress=None):
     if problems:
         return dict(verified=False, got=None, diff=None,
                     error="Rejected by the safety check: " + "; ".join(problems[:4]), secs=0.0)
-    got, err, secs, extra = run_script(code, df_input, full=True)
+    got, err, secs, extra = run_script(code, df_input, timeout=_timeout_for(code), full=True)
     if got is None:
         return dict(verified=False, got=None, diff=None, error=err, secs=secs, **extra)
     ok, diff = compare_results(got, expected)

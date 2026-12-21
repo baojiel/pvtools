@@ -337,6 +337,21 @@ def note_error(exc):
             g._usage_err = type(exc).__name__ if isinstance(exc, BaseException) else str(exc)[:40]
     except Exception:
         pass
+    # Also keep the full error for the user's own "Error log" window.
+    try:
+        from utils import error_log
+        where = "Handled error"
+        try:
+            from dash import ctx as _ctx
+            tid = _ctx.triggered_id
+            if tid is not None:
+                tid = tid.get("type", tid) if isinstance(tid, dict) else tid
+                where = f"Handled error (after: {tid})"
+        except Exception:
+            pass
+        error_log.record(where, exc)
+    except Exception:
+        pass
 
 
 def current_visitor():

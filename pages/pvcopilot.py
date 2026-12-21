@@ -11,6 +11,39 @@ from scipy.stats import gaussian_kde
 import dash_bootstrap_components as dbc
 from app import app
 from utils import usage_log
+from utils import error_log
+from utils import llm_choice
+
+
+# =============================================================================
+# AI MODEL SWITCH (Haiku / Opus) -- quiet pill at the top-right of the Simple
+# card and of Advanced Step 1. Sets the model for column mapping + AI diagnosis
+# (utils.llm_choice); remembered in the browser (llm-choice-store, local).
+# =============================================================================
+LLM_OPTIONS = [("gpt", "Claude Haiku 5.5"), ("opus", "Claude Opus 5.5")]  # "gpt" = default fast model
+_LLM_LABEL = dict(LLM_OPTIONS)
+
+
+def _llm_toggle(where):
+    """Quiet AI-model menu (top-right of the Simple card / Advanced Step 1):
+    shows the current model; click to open a small list, the chosen model
+    carries a check mark on the right."""
+    return html.Details([
+        html.Summary([
+            html.Span("AI", className="pvc-llm-toggle-label"),
+            html.Span(_LLM_LABEL["gpt"], id={"type": "llm-current", "where": where}),
+            html.Span("▾", className="pvc-llm-caret"),
+        ], className="pvc-llm-summary"),
+        html.Div([
+            html.Button([html.Span(label), html.Span("✓", className="pvc-llm-check")],
+                        id={"type": "llm-opt", "where": where, "value": value},
+                        n_clicks=0,
+                        className="pvc-llm-item" + (" is-on" if value == "gpt" else ""))
+            for value, label in LLM_OPTIONS
+        ], className="pvc-llm-list"),
+    ], className="pvc-llm-toggle pvc-llm-menu",
+       title="AI model for column mapping and AI diagnosis "
+             "(Claude Haiku 5.5: fast default; Claude Opus 5.5: slower)")
 
 
 # --- usage tracking (admin dashboard, /admin) -------------------------------
@@ -119,7 +152,12 @@ ANALYZE_TIMEOUT_S = 25
 
 def _run_with_timeout(fn, *args, timeout=STEP_TIMEOUT_S, **kwargs):
     """Run fn(*args, **kwargs), raising FutureTimeout if it exceeds `timeout` s."""
-    fut = _TIMEOUT_POOL.submit(fn, *args, **kwargs)
+    _vid = error_log.current_vid()     # the worker thread has no request:
+
+    def _bound(*a, **k):               # carry the user's id (LLM choice, Run log)
+        error_log.bind(_vid)
+        return fn(*a, **k)
+    fut = _TIMEOUT_POOL.submit(_bound, *args, **kwargs)
     return fut.result(timeout=timeout)
 
 
@@ -807,6 +845,15 @@ def _success_check_badge(size=22):
         "fontWeight": "800", "flex": "0 0 auto", "marginRight": "10px",
         "boxShadow": "0 1px 3px rgba(26,160,110,.35)",
     })
+
+
+# Display names for mapping roles. The internal role key stays "DC Power"
+# (it also holds AC power when no DC column exists), so the UI just says "Power".
+_ROLE_LABEL = {"DC Power": "Power"}
+
+
+def _role_label(role):
+    return _ROLE_LABEL.get(role, role)
 
 
 def _success_row(label, value):
@@ -1513,11 +1560,12 @@ def status_callout(children, tone="info", icon=None,
         return _advisory_panel(title or "Note", items,
                                margin_bottom=margin_bottom, margin_top=margin_top)
 
-    badge = _tone_icon_badge(tone)
+    # The success check mark sits in the title row (as its own block it pushed
+    # the title onto the next line).
+    badge = _success_check_badge() if tone == "success" else _tone_icon_badge(tone)
     body = []
     if tone == "success":
         body.append(_dismiss_button(color=palette["color"]))
-        body.append(_success_check_badge())
     if icon and badge is None:
         body.append(html.Span(icon, style={"marginRight": "8px"}))
 
@@ -1607,12 +1655,12 @@ def _filter_detail_body(key):
             html.Code("rdtools.filtering.poa_filter"),
             "), module temperature outside [\u221240, 100] \u00b0C (",
             html.Code("rdtools.filtering.tcell_filter"),
-            "), and DC power below \u22121 W. This catches sensor faults \u2014 an "
+            "), and power below \u22121 W. This catches sensor faults \u2014 an "
             "irradiance of 34,000 W/m\u00b2, a module at 1,800 \u00b0C \u2014 that would "
-            "otherwise corrupt normalization and clear-sky scoring.",
+            "otherwise corrupt normalization and the clear-sky filter.",
             html.Br(), html.Br(),
             html.B("Time alignment. "),
-            "Daily aggregation and clear-day scoring cut the record at midnight, so a "
+            "Daily aggregation cuts the record at midnight, so a "
             "day must be a solar day. The median clock time of each day\u2019s irradiance "
             "peak is measured; if it is more than 1.5 h from 12:30 the timestamps are "
             "shifted by whole hours to put solar noon near 12:00 (e.g. a UTC logger). "
@@ -1656,8 +1704,8 @@ def _filter_detail_body(key):
         return html.Div([
             "Applied to the raw irradiance signal before power normalization, preserving "
             "the full intraday profile. Each daytime sample is compared against a ",
-            html.B("clear-sky reference"), ", and a day is kept when at least the chosen "
-            "fraction of its daytime samples pass.",
+            html.B("clear-sky reference"), " and removed if it is not clear; night and "
+            "low-light samples are left to the low-irradiance filter.",
             html.Br(), html.Br(),
 
             html.B("The reference. "),
@@ -2521,6 +2569,37 @@ data_agent_body = html.Div([
             }
         ),
     ),
+    # Data correction: the segment check's suggestion, a chart of the daily
+    # performance ratio, the segment switch and the hand editor (filled by
+    # render_step1_segments; hidden until a check has run)
+    html.Div(id="adv-seg-card", className="pvc-seg-card", style={"display": "none"}, children=[
+        html.Div(id="adv-seg-head"),
+        html.Div(id="adv-seg-s1-switch"),
+        html.Div(className="pvc-seg-graph-wrap", children=[
+            html.Div(id="adv-seg-graph-head", className="pvc-seg-graph-head"),
+            dcc.Graph(id="adv-seg-graph", className="pvc-seg-graph", style={"height": "320px"},
+                      config={"displayModeBar": False, "displaylogo": False, "responsive": True}),
+        ]),
+        html.Div(className="pvc-seg-edit", children=[
+            html.Div([html.Span("Cuts", className="pvc-seg-edit-title"),
+                      html.Span("Drag on the chart (or pick a date) to place a cut, then Add cut. "
+                                "Remove a cut with ×. Apply makes Step 3 use these segments.",
+                                className="pvc-seg-edit-hint")]),
+            html.Div(id="adv-seg-cuts", className="pvc-seg-chips"),
+            html.Div(className="pvc-seg-edit-row", children=[
+                # a plain dcc.Input; assets/pvc_seg_drag.js turns it into a native
+                # date input and fills it while you drag on the chart
+                dcc.Input(id="adv-seg-add-date", type="text", placeholder="YYYY-MM-DD",
+                          className="pvc-seg-date"),
+                html.Button("Add cut", id="adv-seg-add-btn", n_clicks=0, className="pvc-seg-ctl"),
+                html.Button("Reset to suggestion", id="adv-seg-reset-btn", n_clicks=0,
+                            className="pvc-seg-ctl"),
+                html.Button("Apply", id="adv-seg-apply-btn", n_clicks=0,
+                            className="pvc-seg-ctl is-primary"),
+            ]),
+            html.Div(id="adv-seg-note", className="pvc-seg-edit-note"),
+        ]),
+    ]),
     html.Button(
         ["Next step ", html.Span("→")],
         id="advanced-next-step-1",
@@ -2649,6 +2728,7 @@ def _example_globe_figure(selected=None):
         projection_type="orthographic",
         projection_rotation=dict(lon=_GLOBE_HOME["lon"],
                                  lat=_GLOBE_HOME["lat"], roll=0),
+        projection_scale=1,
         showland=True, landcolor="#eef2f9",
         showocean=True, oceancolor="#dce8f8",
         showcountries=True, countrycolor="rgba(120,140,180,0.35)",
@@ -2660,6 +2740,12 @@ def _example_globe_figure(selected=None):
                      gridwidth=0.5, dtick=30),
         bgcolor="rgba(0,0,0,0)",
     )
+    # Scroll zoom: never smaller than the full globe, at most 8x in.
+    # minscale/maxscale need plotly >= 5.17; older installs just skip it.
+    try:
+        fig.update_geos(projection_minscale=1, projection_maxscale=8)
+    except ValueError:
+        pass
     fig.update_layout(
         uirevision="example-globe",
         margin=dict(l=0, r=0, t=0, b=0),
@@ -3001,6 +3087,10 @@ _PKG_LOGOS = {
                     "https://github.com/pvlib/pvlib-python", 1.30),
     "pvanalytics": ("function_logos/pvanalytics_logo.png", "PVAnalytics",
                     "https://github.com/pvlib/pvanalytics", 1.05),
+    "pvpro":       ("pvpro_logo.png", "PVPRO",
+                    "https://github.com/DuraMAT/pvpro", 1.30),
+    "sdt":         ("function_logos/sdt_logo.png", "Solar Data Tools",
+                    "https://github.com/slacgismo/solar-data-tools", 1.30),
 }
 
 
@@ -3095,34 +3185,41 @@ _PVPRO_STEP_TARGETS = [
 
 
 
+def _pfield(label, control, tip=None, extra=None, full=False):
+    """A parameter field: short label and box on one line (the longer
+    explanation shows on hover), laid out two per row by .pvc-param-grid."""
+    lab = html.Label(label, className="pvc-pf-label" + (" has-tip" if tip else ""),
+                     title=tip or None)
+    kids = [html.Div([lab, html.Div(control, className="pvc-pf-control")], className="pvc-pf-row")]
+    if extra is not None:
+        kids.append(extra)
+    return html.Div(kids, className="pvc-pf" + (" is-full" if full else ""))
+
+
+_pf_input_style = {**_param_input_style, "maxWidth": "170px"}
+
 low_irra_params = html.Div([
-    html.Div([
-        html.Label("γ — temperature coefficient of power (/°C)", style=_label_style),
-        dcc.Input(id="param-gamma", type="number", value=-0.004, step=0.001, style=_param_input_style, className="pnum"),
-        # Filled in by toggle_gamma_availability_note when Module temperature
-        # isn't mapped — gamma has no effect on the result in that case since
-        # normalize() skips the temperature correction entirely.
-        html.Div(id="param-gamma-note", style={"marginTop": "4px"}),
-    ], style={"marginBottom": "10px"}),
-    html.Div([
-        html.Label("Min. irradiance threshold (W/m²)", style=_label_style),
-        html.Div("Excludes data below this irradiance level.", style=_help_style),
-        dcc.Input(id="param-irr-thresh", type="number", value=300, step=10, min=0, style=_param_input_style, className="pnum"),
-    ], style={"marginBottom": "10px"}),
-    html.Div([
-        html.Label("Min. power / irradiance ratio", style=_label_style),
-        html.Div("Rejects points where P < ratio × G.", style=_help_style),
-        dcc.Input(id="param-power-ratio", type="number", value=0.02, step=0.005, min=0, style=_param_input_style, className="pnum"),
-    ]),
+    _pfield("γ (/°C)", dcc.Input(id="param-gamma", type="number", value=-0.004, step=0.001,
+                                         style=_pf_input_style, className="pnum"),
+            tip="Temperature coefficient of power; corrects the power to 25 °C.",
+            # Filled in by toggle_gamma_availability_note when Module temperature
+            # isn't mapped (gamma then has no effect).
+            extra=html.Div(id="param-gamma-note", style={"marginTop": "4px"})),
+    _pfield("Min irradiance (W/m²)", dcc.Input(id="param-irr-thresh", type="number", value=300,
+                                                  step=10, min=0, style=_pf_input_style, className="pnum"),
+            tip="Excludes readings below this irradiance."),
+    _pfield("Min P/G ratio", dcc.Input(id="param-power-ratio", type="number", value=0.02, step=0.005,
+                                       min=0, style=_pf_input_style, className="pnum"),
+            tip="Rejects readings where P < ratio × G."),
     dcc.Input(id="param-norm-lower",     type="number", value=0.01, style={"display": "none"}),
     dcc.Input(id="param-norm-upper-pct", type="number", value=99,   style={"display": "none"}),
-])
+], className="pvc-param-grid")
 
 outlier_params = html.Div([
-    html.Label("IQR multiplier (k)", style=_label_style),
-    html.Div("Bounds = [Q1 − k·IQR, Q3 + k·IQR]. Tukey default k = 1.5.", style=_help_style),
-    dcc.Input(id="param-iqr-multiplier", type="number", value=1.5, step=0.1, min=0.1, style=_param_input_style, className="pnum"),
-])
+    _pfield("IQR k", dcc.Input(id="param-iqr-multiplier", type="number", value=1.5, step=0.1, min=0.1,
+                               style=_pf_input_style, className="pnum"),
+            tip="Bounds = [Q1 − k·IQR, Q3 + k·IQR]; Tukey default k = 1.5."),
+], className="pvc-param-grid")
 
 # GeoNames cities15000, the same file pages/field_degradation.py searches.
 # Loaded once at import; the page still works (city box simply finds nothing)
@@ -3160,65 +3257,44 @@ _CS_CITY_DEFAULT_OPTIONS = ([_city_option(r) for _, r in _CS_CITIES.head(8).iter
 
 
 def _cs_site_field(label, input_id, placeholder, step, minimum=None, maximum=None):
-    """One optional site field in the clear-sky panel (half-width)."""
+    """One optional site field in the clear-sky panel."""
     kw = {}
     if minimum is not None:
         kw["min"] = minimum
     if maximum is not None:
         kw["max"] = maximum
-    return html.Div([
-        html.Label(label, style={**_label_style, "fontSize": "12px",
-                                 "display": "block", "marginBottom": "4px"}),
-        dcc.Input(id=input_id, type="number", value=None, step=step,
-                  placeholder=placeholder, debounce=True,
-                  style={**_param_input_style, "width": "100%"}, className="pnum", **kw),
-    ], style={"flex": "1 1 0", "minWidth": "0"})
+    return _pfield(label, dcc.Input(id=input_id, type="number", value=None, step=step,
+                                    placeholder=placeholder, debounce=True,
+                                    style=_pf_input_style, className="pnum", **kw))
 
 
 clearsky_params = html.Div([
     html.Div([
-        html.Label("Clear-sky index tolerance", style=_label_style),
-        html.Div("Keeps points whose measured / clear-sky ratio is within ±k of 1 "
-                 "(rdtools.filtering.csi_filter; default 0.15).", style=_help_style),
-        dcc.Input(id="param-cs-csi", type="number", value=0.15, step=0.01,
-                  min=0.01, max=1.0, style=_param_input_style, className="pnum"),
-    ], style={"marginBottom": "10px"}),
-    html.Div([
-        html.Label("Min. clear share of a day", style=_label_style),
-        html.Div("A day counts as clear when at least this fraction of its daytime "
-                 "points pass (0–1). Higher = stricter.", style=_help_style),
+        _pfield("CSI tolerance", dcc.Input(id="param-cs-csi", type="number", value=0.15, step=0.01,
+                                           min=0.01, max=1.0, style=_pf_input_style, className="pnum"),
+                tip="Keeps readings whose measured / clear-sky ratio is within ±k of 1 "
+                    "(rdtools csi_filter; default 0.15)."),
+    ], className="pvc-param-grid"),
+    html.Div([   # legacy whole-day rule; hidden, kept because it is a callback State
         dcc.Input(id="param-cs-energy", type="number", value=0.5, step=0.05,
                   min=0.0, max=1.0, style=_param_input_style, className="pnum"),
-    ], style={"marginBottom": "12px"}),
-
+    ], style={"display": "none"}),
     # ---- optional site information -----------------------------------------
+    html.Div("Site (optional)", className="pvc-pf-section",
+             title="With coordinates the clear-sky reference comes from pvlib's Ineichen model "
+                   "instead of an envelope estimated from your own data. Tilt and azimuth are "
+                   "fitted from the power data (pvanalytics) when left blank."),
     html.Div([
-        html.Label("Site location (optional)", style=_label_style),
-        html.Div("With coordinates the clear-sky reference comes from pvlib's Ineichen "
-                 "model instead of an envelope estimated from your own data — more "
-                 "reliable when the record has few clear days. Tilt and azimuth are "
-                 "fitted from your power data (pvanalytics) when left blank.",
-                 style=_help_style),
-        html.Div([
-            html.Label("City", style={**_label_style, "fontSize": "12px",
-                                      "display": "block", "marginBottom": "4px"}),
-            dcc.Dropdown(
-                id="param-cs-city",
-                options=_CS_CITY_DEFAULT_OPTIONS,
-                placeholder="Search a city to fill the coordinates\u2026",
-                clearable=True, searchable=True, optionHeight=34,
-                style={"fontSize": "13px"},
-            ),
-        ], style={"marginTop": "6px", "maxWidth": "480px"}),
-        html.Div([
-            _cs_site_field("Latitude", "param-cs-lat", "e.g. 37.87", 0.001, -90, 90),
-            _cs_site_field("Longitude", "param-cs-lon", "e.g. -122.27", 0.001, -180, 180),
-        ], style={"display": "flex", "gap": "10px", "marginTop": "8px"}),
-        html.Div([
-            _cs_site_field("Tilt (°)", "param-cs-tilt", "auto", 1, 0, 90),
-            _cs_site_field("Azimuth (°)", "param-cs-azimuth", "auto", 1, 0, 360),
-        ], style={"display": "flex", "gap": "10px", "marginTop": "8px"}),
-    ]),
+        _pfield("City", dcc.Dropdown(
+            id="param-cs-city", options=_CS_CITY_DEFAULT_OPTIONS,
+            placeholder="Search a city\u2026", clearable=True, searchable=True, optionHeight=34,
+            style={"fontSize": "13px", "minWidth": "220px"}), full=True,
+            tip="Fills the latitude and longitude."),
+        _cs_site_field("Latitude", "param-cs-lat", "e.g. 37.87", 0.001, -90, 90),
+        _cs_site_field("Longitude", "param-cs-lon", "e.g. -122.27", 0.001, -180, 180),
+        _cs_site_field("Tilt (\u00b0)", "param-cs-tilt", "auto", 1, 0, 90),
+        _cs_site_field("Azimuth (\u00b0)", "param-cs-azimuth", "auto", 1, 0, 360),
+    ], className="pvc-param-grid"),
 ])
 
 
@@ -3247,21 +3323,20 @@ clearsky_params = html.Div([
 # true before any of the other filters mean anything -- so the row is locked on
 # rather than being a checkbox that should never be cleared.
 FILTER_TABS = [
-    ("basic", "Basic checks & time correction", "cb-timezone",
-     "Physical range limits, time alignment to local solar day, and inverter "
-     "clipping removal (only when a clipping ceiling is detected). Always applied.",
+    ("basic", "Basic checks", "cb-timezone",
+     "Physical ranges, solar-time alignment, clipping. Always on.",
      None, ["rdtools"], True),
-    ("clearsky", "Clear-sky filter", "cb-clearsky",
-     "Keeps smooth, cloud-free irradiance profiles for comparable operating conditions.",
-     "clearsky_params", ["rdtools", "pvlib", "pvanalytics"], False),
-    ("low-irra-power", "Low irradiance / power filter", "cb-low-irra-power",
-     "Drops low-light points where the power-to-irradiance relationship is noisy.",
+    ("low-irra-power", "Low irradiance / power", "cb-low-irra-power",
+     "Drops low-light, noisy readings.",
      "low_irra_params", ["rdtools"], False),
-    ("outlier", "Outlier removal (IQR)", "cb-outlier",
-     "Removes statistical outliers in the normalized series using an IQR rule.",
+    ("outlier", "Outliers (IQR)", "cb-outlier",
+     "Drops statistical outliers.",
      "outlier_params", ["pvanalytics"], False),
+    ("clearsky", "Clear-sky filter", "cb-clearsky",
+     "Keeps clear-sky readings only.",
+     "clearsky_params", ["rdtools", "pvlib", "pvanalytics"], False),
 ]
-_FILTER_TAB_DEFAULT = "clearsky"
+_FILTER_TAB_DEFAULT = "basic"
 
 
 def _filter_tab_style(active):
@@ -3276,24 +3351,17 @@ def _filter_tab_style(active):
     }
 
 
-def _filter_tab(key, label, checkbox_id, description, active, locked=False):
+def _filter_tab(key, label, checkbox_id, description, active, locked=False, checked=True):
     """One row of the left rail.
 
     `locked` keeps the checkbox present (its value still feeds the
     `filter-options` sync, so the pipeline keeps running this step) but
     disabled, because clearing it is not a supported state.
     """
-    title_children = [label]
-    if locked:
-        title_children.append(html.Span("always on", style={
-            "marginLeft": "8px", "fontSize": "10.5px", "fontWeight": "700",
-            "letterSpacing": "0.04em", "textTransform": "uppercase",
-            "color": "#475569", "background": "#e2e8f0",
-            "borderRadius": "999px", "padding": "2px 7px",
-            "verticalAlign": "middle", "whiteSpace": "nowrap"}))
+    title_children = [label]   # "always applied" is said once, in the group heading
     return html.Div(
         [
-            dbc.Checkbox(id=checkbox_id, value=True, disabled=locked,
+            dbc.Checkbox(id=checkbox_id, value=checked, disabled=locked,
                          input_style={"accentColor": NAVY},
                          style={"marginTop": "1px", "flex": "0 0 auto"}),
             html.Div([
@@ -3342,7 +3410,7 @@ def _filter_summary_body(key):
                 [html.B("Irradiance"), " kept within 0\u20131500 W/m\u00b2 \u2014 anything "
                  "outside is a sensor fault, not weather."],
                 [html.B("Module temperature"), " kept within \u221240 to 100 \u00b0C."],
-                [html.B("DC power"), " below \u22121 W dropped (small negatives at night "
+                [html.B("Power"), " below \u22121 W dropped (small negatives at night "
                  "are normal noise and are kept)."],
                 [html.B("Timestamps"), " localized, and daylight-saving jumps corrected, "
                  "so the time axis is monotonic before anything else runs."],
@@ -3382,6 +3450,85 @@ def _filter_panel(key, label, body, active, packages=()):
     )
 
 
+# -----------------------------------------------------------------------------
+# Extra filters: off unless switched on. "Extra filters" (top right) suggests
+# them from the data (fixed rules by default, or the LLM); the values can then
+# be picked or typed. Logic: page_supporting_files/extra_filters.py; callbacks
+# in the EXTRA FILTERS section at the end of this file.
+# -----------------------------------------------------------------------------
+XF_TABS = [   # (tab key, filter key, label, checkbox id, one-line description)
+    ("xf-snow", "snow", "Snow / frost days", "xf-cb-snow",
+     "Drops cold days with low output."),
+    ("xf-elevation", "elevation", "Low sun elevation", "xf-cb-elevation",
+     "Drops readings with the sun low."),
+    ("xf-faults", "faults", "Fault periods", "xf-cb-faults",
+     "Drops listed outage periods."),
+]
+_XF_RULE_TEXT = {
+    "snow": [
+        "Drops a day whose performance ratio is below the threshold \u00d7 its 31-day median "
+        "while the modules were at or below the set temperature. Needs module temperature.",
+        "Estimate values switches it on from 3 such days.",
+    ],
+    "elevation": [
+        "Sun position from the clear-sky site coordinates, or from the day length in the data.",
+        "Estimate values suggests 10\u00b0 when kept readings below 10\u00b0 are clearly low "
+        "(median < 0.92, 100+ readings), 20\u00b0 when 10\u201320\u00b0 is low too.",
+    ],
+    "faults": [
+        "One period per line, e.g. 2018-02-14 to 2018-03-08; a single date drops one day.",
+        "Estimate values lists outages of 90 days or less that recover, never a drop that stays.",
+    ],
+}
+
+
+def _filter_group_head(title, note):
+    return html.Div([html.Span(title, className="pvc-filter-group-title"),
+                     html.Span(note, className="pvc-filter-group-note")],
+                    className="pvc-filter-group")
+
+
+def _xf_panel(tab_key, key, label):
+    if key == "snow":
+        body = html.Div([
+            _pfield("PR below (\u00d7 median)", dcc.Input(
+                id="xf-snow-rel", type="number", value=0.8, min=0.1, max=1.0, step=0.05,
+                style=_pf_input_style, className="pnum"),
+                tip="Daily performance ratio below this fraction of its 31-day median."),
+            _pfield("Module \u2264 (\u00b0C)", dcc.Input(
+                id="xf-snow-tmod", type="number", value=2, min=-30, max=20, step=0.5,
+                style=_pf_input_style, className="pnum"),
+                tip="Lowest module temperature of the day at or below this value."),
+        ], className="pvc-param-grid")
+    elif key == "elevation":
+        body = html.Div([
+            _pfield("Sun below (\u00b0)", dcc.Input(
+                id="xf-elev-deg", type="number", value=10, min=1, max=45, step=1,
+                list="xf-elev-options", style=_pf_input_style, className="pnum"),
+                tip="Pick 5\u201325\u00b0 from the list or type any angle."),
+            html.Datalist([html.Option(value=str(v)) for v in (5, 10, 15, 20, 25)],
+                          id="xf-elev-options"),
+        ], className="pvc-param-grid")
+    else:
+        body = html.Div([_pfield("Periods", dcc.Textarea(
+            id="xf-fault-periods", value="", placeholder="2018-02-14 to 2018-03-08",
+            className="pvc-xf-textarea"), full=True, tip="One period per line.")],
+            className="pvc-param-grid")
+    return html.Div(
+        [
+            html.Div(label, style={
+                "fontSize": "12px", "fontWeight": "700", "color": INK_SOFT,
+                "textTransform": "uppercase", "letterSpacing": "0.08em", "marginBottom": "12px",
+                "fontFamily": "Archivo, system-ui, sans-serif"}),
+            html.Div(body, style={"maxWidth": "720px"}),
+            html.Div(_filter_summary_bullets(_XF_RULE_TEXT[key]),
+                     style={"maxWidth": "760px", "marginTop": "12px"}),
+        ],
+        id={"type": "filter-panel", "key": tab_key},
+        style={"display": "none"},
+    )
+
+
 _FILTER_EST_BTN_STYLE = {
     "display": "inline-flex", "alignItems": "center", "gap": "6px",
     "padding": "9px 18px", "fontSize": "13px", "fontWeight": "800",
@@ -3390,6 +3537,12 @@ _FILTER_EST_BTN_STYLE = {
     "borderRadius": "999px", "cursor": "pointer", "whiteSpace": "nowrap",
 }
 
+
+_FILTER_EST_ROW_STYLE = {"display": "flex", "alignItems": "center",
+                         "justifyContent": "space-between", "gap": "12px", "flexWrap": "wrap"}
+_PANEL_BOX_STYLE = {"padding": "16px 18px", "background": "#f8fafc",
+                    "border": f"1px solid {BORDER}", "borderRadius": "16px", "marginBottom": "14px"}
+_FILTER_APPLY_ROW_STYLE = {"display": "flex", "alignItems": "center", "gap": "18px", "flexWrap": "wrap"}
 
 filter_agent_body = html.Div([
     # Hidden checklist preserving the value contract for callbacks
@@ -3408,9 +3561,10 @@ filter_agent_body = html.Div([
 
     html.Button(
         [
-            html.Span("✓", className="pvc-step-fold-check"),
-            html.Span("Filters applied", className="pvc-step-fold-title"),
-            html.Span("Click to show or hide filter settings", className="pvc-step-fold-help"),
+            html.Span("✓", id="filter-fold-check", className="pvc-step-fold-check"),
+            html.Span("Filters applied", id="filter-fold-title", className="pvc-step-fold-title"),
+            html.Span("Click to show or hide filter settings", id="filter-fold-help",
+                      className="pvc-step-fold-help"),
             html.Span("⌄", className="pvc-step-fold-arrow"),
         ],
         id="toggle-filter-settings",
@@ -3420,19 +3574,25 @@ filter_agent_body = html.Div([
 
     html.Div(
         [
-            section_label("Recommended filters"),
-            html.Button(
-                [html.Span("\u2726", style={"marginRight": "2px"}),
-                 "Estimate from data"],
-                id="filter-estimate-btn", n_clicks=0,
-                title="Set the filter thresholds automatically from the loaded data.",
-                style=_FILTER_EST_BTN_STYLE,
-            ),
+            section_label("Filters"),
+            html.Div([
+                html.Button(
+                    [html.Span("\u2726", style={"marginRight": "2px"}),
+                     "Estimate values"],
+                    id="filter-estimate-btn", n_clicks=0,
+                    title="Set the basic filters' thresholds and the extra filters from the loaded data.",
+                    style=_FILTER_EST_BTN_STYLE,
+                ),
+                dcc.RadioItems(
+                    id="xf-method",
+                    options=[{"label": "Rules", "value": "rules"}, {"label": "LLM", "value": "llm"}],
+                    value="rules", className="pvc-xf-method",
+                    inputStyle={"display": "none"}),
+            ], className="pvc-filter-actions"),
         ],
+        id="filter-estimate-row",
         className="pvc-step-config-item",
-        style={"display": "flex", "alignItems": "center",
-               "justifyContent": "space-between", "gap": "12px",
-               "flexWrap": "wrap"},
+        style=_FILTER_EST_ROW_STYLE,
     ),
     # `pvc-step-config-item` is the marker the step-fold CSS hides, so this
     # note collapses together with the filter settings it describes instead of
@@ -3443,8 +3603,12 @@ filter_agent_body = html.Div([
         [
             # left rail: the filters themselves
             html.Div(
-                [_filter_tab(k, label, cb, desc, k == _FILTER_TAB_DEFAULT, locked)
-                 for k, label, cb, desc, _body, _pkgs, locked in FILTER_TABS],
+                [_filter_group_head("Basic filters", "On by default")]
+                + [_filter_tab(k, label, cb, desc, k == _FILTER_TAB_DEFAULT, locked)
+                   for k, label, cb, desc, _body, _pkgs, locked in FILTER_TABS]
+                + [_filter_group_head("Extra filters", "Off unless needed")]
+                + [_filter_tab(t, label, cb, desc, False, checked=False)
+                   for t, _k, label, cb, desc in XF_TABS],
                 className="pvc-filter-rail",
             ),
             # right pane: settings for the selected filter
@@ -3454,22 +3618,19 @@ filter_agent_body = html.Div([
                                 "low_irra_params": low_irra_params,
                                 "outlier_params": outlier_params}.get(body_name),
                                k == _FILTER_TAB_DEFAULT, packages=pkgs)
-                 for k, label, _cb, _desc, body_name, pkgs, _locked in FILTER_TABS],
+                 for k, label, _cb, _desc, body_name, pkgs, _locked in FILTER_TABS]
+                + [_xf_panel(t, k, label) for t, k, label, _cb, _d in XF_TABS],
                 className="pvc-filter-detail",
             ),
         ],
+        id="filter-split",
         className="pvc-advanced-filter-split pvc-step-config-item",
-        style={
-            "padding": "16px 18px",
-            "background": "#f8fafc",
-            "border": f"1px solid {BORDER}",
-            "borderRadius": "16px",
-            "marginBottom": "14px",
-        }
+        style=_PANEL_BOX_STYLE,
     ),
 
     dcc.Store(id="_cb-sync-dummy"),
 
+    html.Div([
     html.Button(
         ["Apply filters ", html.Span("→")],
         id="filter-btn",
@@ -3488,6 +3649,23 @@ filter_agent_body = html.Div([
             "fontFamily": "Archivo, system-ui, sans-serif",
         }
     ),
+    # Auto mode (default): thresholds are estimated from the data on every
+    # Apply and tuned internally until enough points survive.
+    dcc.Checklist(
+        id="filter-auto-params",
+        options=[{"label": html.Span([
+            html.Span("Auto-estimate filter values", style={"fontWeight": 700, "color": INK}),
+            html.Span(" (basic and extra filters, by the method set top right) — uncheck to use "
+                      "the values above as typed",
+                      style={"color": INK_SOFT})]), "value": "auto"}],
+        value=["auto"],
+        inputStyle={"marginRight": "8px", "accentColor": NAVY, "width": "15px", "height": "15px",
+                    "verticalAlign": "middle"},
+        labelStyle={"display": "inline-flex", "alignItems": "center", "cursor": "pointer"},
+        style={"fontSize": "13px", "fontFamily": "Inter, system-ui, sans-serif"},
+    ),
+    ], id="filter-apply-row", className="pvc-step-config-item",
+       style=_FILTER_APPLY_ROW_STYLE),
 
 
     # Output area
@@ -3924,14 +4102,14 @@ def _yoy_possible(daily):
     return span is not None and span >= _MIN_YEARS_FOR_YOY
 
 
-def _yoy_fallback_note(used, span_years, requested="YoY"):
+def _yoy_fallback_note(used, span_years, requested="YoY", what="record"):
     """Callout explaining that YoY could not be computed on this record and
     which method was reported instead."""
     span_txt = f"{span_years:.1f} years" if span_years is not None else "too short a span"
     return status_callout(
-        [html.Strong(f"{requested} not available for this record"),
+        [html.Strong(f"{requested} not available for this {what}"),
          f"Year-over-Year (rdtools) needs at least {_MIN_YEARS_FOR_YOY:g} years of "
-         f"usable data; this record spans {span_txt} after filtering. "
+         f"usable data; this {what} spans {span_txt} after filtering. "
          f"The rate shown is from {used} instead."],
         tone="warning", margin_bottom="14px",
     )
@@ -4192,6 +4370,15 @@ def _merged_data_notes(df, mapped, base_notes=None):
     Simple mode so both surface exactly the same set of advisory notes
     rather than Simple silently dropping the ones Advanced shows."""
     temp_notes = _no_temperature_notes(mapped)
+    try:
+        if mapped and not _has_irradiance(df, mapped):
+            temp_notes = temp_notes + [
+                ("Irradiance set to \u201cNone (power only)\u201d" if mapped.get(SDT_CHOICE_KEY)
+                 else "No irradiance column identified")
+                + " \u2014 the degradation rate will be estimated from power alone with "
+                "Solar Data Tools; it might be less accurate than the irradiance-based pipeline."]
+    except Exception:
+        pass
     if df is None:
         return list(base_notes or []) + temp_notes
     numeric_notes, _ = _numeric_coverage_issues(df, mapped)
@@ -4262,7 +4449,7 @@ def _no_numeric_block(df, mapped):
         return None
     return status_callout(
         [html.Strong("Not enough data to analyze. "),
-         f"The DC Power column '{block_col}' has no numeric values \u2014 it's "
+         f"The power column '{block_col}' has no numeric values \u2014 it's "
          "stored as text or every value is invalid. Filtering and the "
          "degradation calculation are disabled until this is fixed."],
         tone="error", margin_bottom="14px",
@@ -4277,7 +4464,9 @@ def _no_numeric_block(df, mapped):
 # without it — unlike Module temperature, which normalize() can proceed
 # without (skipping the temperature/gamma correction), Irradiance has no
 # such fallback anywhere downstream.
-_REQUIRED_FOR_STEP2 = ("DC Power", "Time", "Irradiance")
+# Irradiance is no longer required: a file without it is analysed with Solar
+# Data Tools on the power column alone (see "POWER ONLY" below).
+_REQUIRED_FOR_STEP2 = ("DC Power", "Time")
 
 
 def _time_axis_plausible(df, mapped=None):
@@ -4349,12 +4538,16 @@ def _step2_lock_reason(df, mapped):
                       "unusable.")
         else:
             verb = "is" if len(missing_required) == 1 else "are"
-            detail = (f"Select a column for {' and '.join(missing_required)} above "
+            detail = (f"Select a column for {' and '.join(_role_label(m) for m in missing_required)} above "
                       f"\u2014 {'this' if len(missing_required) == 1 else 'these'} "
                       f"{verb} required before filtering or the degradation "
                       "calculation can run.")
         return status_callout(
-            [html.Strong("Can't proceed yet. "), detail],
+            [html.Strong("Can't proceed yet. "), detail,
+             html.Div("Tip: if the AI missed a column, pick it from the dropdown above, "
+                      "or switch the AI model (Haiku / Opus, top-right of this step) "
+                      "and run prescreening again.",
+                      style={"marginTop": "6px", "fontSize": "12.5px", "opacity": 0.8})],
             tone="error", margin_bottom="14px",
         )
     if df is None:
@@ -4560,14 +4753,14 @@ def _code_export_panel(prefix):
                 className="pvc-ai-diagnostic-header",
             ),
             html.Div(
-                "AI writes one runnable script for this exact analysis (typically "
+                "PV-Copilot writes one runnable script for this exact analysis (typically "
                 "10–40 s). Then click Verify code to run it on your data and check it "
                 "reproduces the rate above.",
                 style={"fontSize": "13.5px", "color": INK_SOFT, "margin": "-4px 0 12px",
                        "lineHeight": "1.5"},
             ),
             html.Button(
-                [html.Span("✦", className="pvc-ai-diagnostic-icon"), "Generate code with AI"],
+                [html.Span("✦", className="pvc-ai-diagnostic-icon"), "Generate code"],
                 id=f"{prefix}-code-btn",
                 n_clicks=0,
                 className="pvc-ai-diagnostic-button pvc-primary-action",
@@ -4609,7 +4802,8 @@ calc_agent_body = html.Div([
         n_clicks=0,
         className="pvc-step-fold-summary",
     ),
-    html.Div(section_label("Choose a metric"), className="pvc-step-config-item"),
+    html.Div(section_label("Choose a metric"), id="metric-choice-heading",
+             className="pvc-step-config-item pvc-sdt-hide"),
     # Populated by gate_yoy_by_duration() when the record is too short for YoY.
     # It sits directly under the section heading (rather than below the method
     # list) so the reason a method is greyed out is visible before the person
@@ -4617,6 +4811,10 @@ calc_agent_body = html.Div([
     # step-fold CSS hides, so the note collapses away with the rest of the
     # metric settings instead of dangling under the collapsed header.
     html.Div(id="yoy-disabled-note", style={"display": "none"},
+             className="pvc-step-config-item pvc-sdt-hide"),
+    # No irradiance column: says that the rate will come from Solar Data Tools
+    # on the power column (gate_sdt_by_irradiance).
+    html.Div(id="sdt-auto-note", style={"display": "none"},
              className="pvc-step-config-item"),
     html.Div([
         # Category 1 — statistical / trend methods (YoY, LR, HW, ARIMA, CSD).
@@ -4664,7 +4862,9 @@ calc_agent_body = html.Div([
             "margin": "18px 0 16px 0",
         }),
 
-        # Category 2 — physics-based SDM fit (PVPRO only, for now).
+        # Category 2 — physics-based SDM fit (PVPRO only, for now). Wrapped so the
+        # whole block can fade out when PVPRO is disabled for the data.
+        html.Div([
         _metric_category_heading(
             "single-diode-model fitting",
             logos=html.Div([
@@ -4696,6 +4896,7 @@ calc_agent_body = html.Div([
                         "accentColor": NAVY},
             style={"marginBottom": "0"},
         ),
+        ], className="pvc-pvpro-block"),
 
         # Hidden "master" radio that downstream callbacks read for the
         # currently-selected method.  The two visible RadioItems above
@@ -4719,13 +4920,8 @@ calc_agent_body = html.Div([
             ),
             style={"display": "none"},
         ),
-    ], className="pvc-step-config-item pvc-advanced-metric-panel", style={
-        "padding": "16px 18px",
-        "background": "#f8fafc",
-        "border": f"1px solid {BORDER}",
-        "borderRadius": "16px",
-        "marginBottom": "14px",
-    }),
+    ], id="metric-choice-panel", className="pvc-step-config-item pvc-advanced-metric-panel pvc-sdt-hide",
+       style=_PANEL_BOX_STYLE),
 
     dcc.Store(id="_rb-sync-dummy"),
 
@@ -4749,7 +4945,8 @@ calc_agent_body = html.Div([
     ),
 
     # Collapsible metric explanations (descriptions, equations, references)
-    html.Div(metric_explanations_block(), className="pvc-step-config-item"),
+    html.Div(metric_explanations_block(), id="metric-explanations",
+             className="pvc-step-config-item pvc-sdt-hide"),
 
     # FAST methods (YoY/LR/HW/ARIMA/CSD) render under the dcc.Loading spinner.
     # `target_components` scopes the spinner to ONLY the degradation-output's
@@ -4787,7 +4984,7 @@ calc_agent_body = html.Div([
 # =============================================================================
 code_agent_body = html.Div([
     html.Div(
-        "Want to reproduce this analysis on your own machine? AI turns every step of this "
+        "Want to reproduce this analysis on your own machine? PV-Copilot turns every step of this "
         "run — your mapped variables, filter settings and degradation method — into one "
         "clean, runnable Python script. Once it's shown, click Verify code and PV-Copilot "
         "runs the script on your data to check it gives the same degradation rate.",
@@ -4806,7 +5003,7 @@ code_agent_body = html.Div([
     # navigation ("download" vs. "generate then download").
     html.Button(
         [html.Span("✦", className="pvc-ai-diagnostic-icon", style={"marginRight": "8px"}),
-         "Generate code with AI"],
+         "Generate code"],
         id="generate-code-btn",
         n_clicks=0,
         className="pvc-primary-action",
@@ -4962,6 +5159,9 @@ common_header = html.Div(
             [
               html.Div(
                 [
+            # Eyebrow + Note / Offline pills on one line; pill details open
+            # on hover or tap (tabIndex + CSS :focus-within).
+            html.Div([
             html.Div("✦  LLM-EMPOWERED PV DEGRADATION PIPELINE", style={
                 "fontSize": "15px",
                 "color": ACCENT,
@@ -4969,8 +5169,57 @@ common_header = html.Div(
                 "fontWeight": "800",
                 "textTransform": "uppercase",
                 "letterSpacing": "0.12em",
-                "marginBottom": "12px",
             }),
+            html.Div(
+            [
+                html.Div(
+                    [
+                        html.Span("ⓘ Note", className="pvc-pill"),
+                        html.Div(
+                            [
+                                "This tool is under active development. Online use "
+                                "doesn't need an API key. Problems? ",
+                                html.A("Contact us", href="mailto:baojieli@lbl.gov"),
+                                ".",
+                            ],
+                            className="pvc-pop",
+                        ),
+                    ],
+                    className="pvc-pill-wrap", tabIndex="0",
+                ),
+                html.Div(
+                    [
+                        html.Span("⤓ Offline version", className="pvc-pill"),
+                        html.Div(
+                            [
+                                html.Div("Run the same pipeline on your own computer, "
+                                         "with your own data and LLM key."),
+                                html.Code("pip install pvcopilot", className="pvc-pop-code"),
+                                html.Code("pvcopilot ui", className="pvc-pop-code"),
+                                html.Ul([
+                                    html.Li("Opens the same web app at 127.0.0.1:8050"),
+                                    html.Li(["Or call it from Python: ",
+                                             html.Code("pvcopilot.analyze(...)")]),
+                                    html.Li("Python 3.10 / 3.11; AI features optional "
+                                            "(any OpenAI-compatible key)"),
+                                ], className="pvc-pop-list"),
+                                html.Div([
+                                    html.A("GitHub ↗", href="https://github.com/baojiel/PVCopilot",
+                                           target="_blank", rel="noopener"),
+                                    html.A("PyPI ↗", href="https://pypi.org/project/pvcopilot/",
+                                           target="_blank", rel="noopener"),
+                                ], className="pvc-pop-links"),
+                            ],
+                            className="pvc-pop",
+                        ),
+                    ],
+                    className="pvc-pill-wrap", tabIndex="0",
+                ),
+            ],
+            className="pvc-pills",
+          ),
+            ], style={"display": "flex", "alignItems": "center", "flexWrap": "wrap",
+                      "gap": "10px 16px", "marginBottom": "12px"}),
             html.H1("Agentic PV Degradation Analysis", style={
                 "fontSize": "44px",
                 "fontFamily": "Archivo, system-ui, sans-serif",
@@ -4999,24 +5248,6 @@ common_header = html.Div(
               _hero_logo_cloud(),
             ],
             style={"display": "flex", "alignItems": "center", "gap": "28px"},
-          ),
-          soft_blue_callout(
-                [
-                    html.B("Note: "),
-                    "This tool is currently under active development. ",
-                    "Online usage doesn't require "
-                    "a user API key. If you encounter issues, please ",
-                    html.A(
-                        "contact us",
-                        href="mailto:baojieli@lbl.gov",
-                        style={"color": "#0c4a6e",
-                               "textDecoration": "underline",
-                               "fontWeight": "600"},
-                    ),
-                    ".",
-                ],
-                margin_top="20px",
-                margin_bottom="0",
           ),
         ],
         style={"padding": "40px 44px 24px"},
@@ -5135,6 +5366,7 @@ chat_stream = html.Div(
                     [
                         html.Div(
                             [
+                                _llm_toggle("advanced"),
                                 html.Div("STEP 01", className="pvc-advanced-panel-kicker"),
                                 html.H2("Data prescreening", className="pvc-advanced-panel-title"),
                                 html.P(
@@ -5875,6 +6107,7 @@ simple_mode_panel = html.Div(
     [
         html.Div(
             [
+                _llm_toggle("simple"),
                 html.Div("One click, full pipeline.", className="pvc-simple-heading"),
                 html.Div(
                     "PV Copilot runs pre-screening and filtering with best-practice "
@@ -5918,6 +6151,9 @@ simple_mode_panel = html.Div(
                     className="pvc-simple-run-row",
                 ),
                 html.Div(id="simple-status", className="pvc-simple-progress"),
+                # Solar Data Tools progress (filled by simple_sdt_progress)
+                html.Div(id="simple-sdt-progress", className="pvc-simple-progress",
+                         style={"marginTop": "0"}),
             ],
             id="simple-start-view",
             className="pvc-simple-start",
@@ -6029,7 +6265,40 @@ def _modal_shell(kicker, title, subtitle, body_children, modal_class=""):
 
 
 def methods_modal():
-    def row(number, title, description):
+    def C(name):
+        return html.Code(name, style={"fontSize": "11.5px", "color": "#1d4ed8",
+                                      "background": "#eff6ff", "borderRadius": "5px",
+                                      "padding": "1px 5px", "whiteSpace": "nowrap"})
+
+    def text_pkg(name, href):
+        # packages without a logo asset: a small linked wordmark pill
+        return html.A(name, href=href, target="_blank", title=f"{name} on GitHub", style={
+            "fontSize": "11.5px", "fontWeight": 700, "color": NAVY, "textDecoration": "none",
+            "border": "1px solid rgba(79,139,255,0.35)", "borderRadius": "999px",
+            "padding": "2px 9px", "background": "white", "whiteSpace": "nowrap"})
+
+    def logos(*items):
+        return html.Div([_pkg_logo(i, height=16) if isinstance(i, str) else i for i in items],
+                        style={"display": "flex", "alignItems": "center", "gap": "12px",
+                               "flexWrap": "wrap", "marginTop": "9px"})
+
+    def steps(*items):
+        # one line per task: label on the left, the functions that do it on the right
+        lines = []
+        for it in items:
+            label, funcs = it[0], it[1]
+            as_code = it[2] if len(it) > 2 else True
+            lines.append(html.Div([
+                html.Div(label, style={"fontSize": "12px", "fontWeight": 700, "color": INK,
+                                       "flex": "0 0 170px", "paddingTop": "2px"}),
+                html.Div([C(f) if as_code else html.Span(f) for f in funcs],
+                         style={"display": "flex", "flexWrap": "wrap", "gap": "4px 6px",
+                                "flex": "1 1 auto", "minWidth": 0}),
+            ], style={"display": "flex", "gap": "10px", "padding": "4px 0",
+                      "borderTop": "1px solid rgba(15,23,42,0.06)" if lines else "none"}))
+        return lines
+
+    def row(number, title, description, pkgs=None):
         return html.Div(
             style={
                 "padding": "12px 15px", "display": "flex", "gap": "14px",
@@ -6049,8 +6318,9 @@ def methods_modal():
                 ),
                 html.Div([
                     html.Div(title, style={"fontSize": "14.5px", "fontWeight": 800, "marginBottom": "2px"}),
-                    html.P(description, style={"margin": 0, "fontSize": "12.5px", "lineHeight": "1.45", "color": INK_SOFT}),
-                ]),
+                    html.Div(description, style={"margin": "4px 0 0", "fontSize": "12.5px", "lineHeight": "1.6", "color": INK_SOFT}),
+                    pkgs,
+                ], style={"minWidth": 0}),
             ],
         )
 
@@ -6059,10 +6329,105 @@ def methods_modal():
         "How PV Copilot works.",
         "Every rate comes from the same four-stage pipeline; Advanced mode exposes every knob.",
         [
-            row(1, "Pre-screening & QA", "Completeness and gap checks, timezone alignment, automatic column identification, and outlier flagging on raw signals."),
-            row(2, "Filtering & normalization", "Basic range checks, clear-sky detection, an irradiance threshold, temperature-corrected normalization, and night removal — all tunable."),
-            row(3, "Degradation modelling", "Fit year-on-year, linear regression, Holt-Winters, ARIMA, seasonal decomposition, or the PVPRO single-diode model."),
-            row(4, "Code generation", "Export a runnable Python script that reproduces your exact pipeline."),
+            row(1, "Pre-screening & QA", steps(
+                ("Column mapping", ["LLM: Claude Haiku 5.5 (default) or Claude Opus 5.5"], False),
+                ("Data correction (segments)", [
+                    "Cut at data gaps of 90 days or more (fixed rule) and at abrupt, lasting level "
+                    "shifts in the daily performance ratio (part swaps, re-wiring, sensor changes). A "
+                    "step scan lists candidates; very clear steps are cut by the rule and the LLM judges "
+                    "the rest, but never cuts a step that comes back, repeats every year or does not "
+                    "last, an upward step under 4 %, or a downward step under 10 % unless it is "
+                    "repaired within two years (power lost in one jump stays in the rate); a lasting "
+                    "downward step of 4–10 % is drawn as a potential level shift (blue dotted line) "
+                    "and can be cut by hand. Each segment "
+                    "gets its own rate; segments under one year are not analysed. Cuts can be edited "
+                    "by hand in Advanced mode, Step 1."], False),
+                ("Time zone / DST", ["pvanalytics.features.daytime",
+                                     "pvanalytics.quality.time.shifts_ruptures"]),
+            ), logos("pvanalytics")),
+            row(2, "Filtering & normalization", steps(
+                ("Basic filters", ["On by default; each can be switched off in Advanced mode "
+                                   "(except the range checks)."], False),
+                ("Range checks", ["rdtools.filtering.poa_filter", "rdtools.filtering.tcell_filter"]),
+                ("Inverter clipping", ["rdtools.filtering.quantile_clip_filter"]),
+                ("Clear-sky reference", ["pvlib.location.Location.get_clearsky",
+                                         "pvlib.irradiance.get_total_irradiance",
+                                         "pvanalytics.system.infer_orientation_fit_pvwatts",
+                                         "rdtools.normalization.irradiance_rescale"]),
+                ("Clear-sky test (per point)", ["rdtools.filtering.csi_filter",
+                                                "pvlib.clearsky.detect_clearsky"]),
+                ("Normalization", ["rdtools.normalization.pvwatts_dc_power"]),
+                ("Low irradiance / power", ["rdtools.filtering.normalized_filter"]),
+                ("Outliers (IQR)", ["pvanalytics.quality.outliers.tukey"]),
+                ("Extra filters", ["Off unless the data need them; they remove only readings the "
+                                   "basic filters kept."], False),
+                ("Snow / frost days", ["Days with a performance ratio below 0.8 \u00d7 its 31-day "
+                                       "median while the modules were at or below 2 \u00b0C (needs "
+                                       "module temperature); on from 3 such days."], False),
+                ("Low sun elevation", ["Readings with the sun below a set angle (10\u00b0 or 20\u00b0 "
+                                       "suggested when the kept low-sun readings are clearly low); "
+                                       "sun position from the site coordinates or the day length."], False),
+                ("Fault periods", ["Outages and partial outages of 90 days or less that recover "
+                                   "(7-day median below 0.8, or 14-day season-free dip below \u22127 %); "
+                                   "a drop that does not recover is never excluded."], False),
+                ("Estimate values", ["Basic thresholds from the data; extra filters decided by "
+                                     "fixed rules (default) or the LLM, which never sees the rate. "
+                                     "Every value can be changed by hand. Simple mode uses the rules."], False),
+                ("Daily aggregation", ["rdtools.aggregation.aggregation_insol"]),
+            ), logos("rdtools", "pvlib", "pvanalytics")),
+            row(3, "Degradation modelling", steps(
+                ("Year-on-year", ["rdtools.degradation.degradation_year_on_year"]),
+                ("Linear regression", ["rdtools.degradation.degradation_ols"]),
+                ("Seasonal decomposition", ["rdtools.degradation.degradation_classical_decomposition"]),
+                ("Holt-Winters", ["statsmodels.tsa.holtwinters.ExponentialSmoothing"]),
+                ("ARIMA", ["statsmodels.tsa.statespace.sarimax.SARIMAX"]),
+                ("PVPRO single-diode", ["pvlib.pvsystem.calcparams_desoto",
+                                        "pvlib.singlediode.bishop88_mpp",
+                                        "scipy.optimize.minimize"]),
+                ("No irradiance: power-only fallback", ["solardatatools.DataHandler.run_pipeline",
+                                                "solardatatools.DataHandler.run_loss_factor_analysis"]),
+                ("AI diagnosis", ["LLM: Claude Haiku 5.5 (default) or Claude Opus 5.5"], False),
+            ), logos("rdtools", "pvlib", "pvpro", "sdt",
+                     text_pkg("statsmodels", "https://github.com/statsmodels/statsmodels"),
+                     text_pkg("SciPy", "https://github.com/scipy/scipy"))),
+            row(4, "Code generation", [
+                "PV-Copilot assembles a runnable Python script from the same functions and "
+                "settings used in your run, an LLM (Claude Haiku 5.5, Anthropic) rewrites it for "
+                "readability, and Verify re-runs it on your data and compares the degradation "
+                "rate with the app's.",
+            ]),
+            html.Div([
+                html.B("LLMs used on this site. ", style={"color": INK}),
+                "Claude Haiku 5.5 (Anthropic) by default, with GPT-5.4 mini (OpenAI) as a "
+                "backup if it is unavailable. For column mapping, the segment check, the extra "
+                "filters (when LLM is picked in Step 2) and AI diagnosis you "
+                "can switch to Claude Opus 5.5 (Anthropic) with the AI model menu. "
+                "Code rewrite and the chat assistant always use the default model. "
+                "The pip package works with any OpenAI-compatible endpoint.",
+            ], style={"fontSize": "12.5px", "lineHeight": "1.6", "color": INK_SOFT,
+                      "padding": "10px 15px", "borderRadius": "14px", "marginBottom": "8px",
+                      "background": "rgba(255,255,255,0.7)",
+                      "border": "1px solid rgba(255,255,255,0.8)"}),
+            html.Div([
+                html.Div(style={"flex": "1 1 auto"}, children=[
+                html.Span("POWER ONLY", style={
+                    "fontSize": "10.5px", "fontWeight": 800, "letterSpacing": ".06em",
+                    "color": "white", "background": NAVY, "borderRadius": "999px",
+                    "padding": "2px 8px", "marginRight": "8px"}),
+                "Files without an irradiance column are analysed with ",
+                html.A("Solar Data Tools", href="https://github.com/slacgismo/solar-data-tools",
+                       target="_blank", style={"color": NAVY, "fontWeight": 700}),
+                " (SLAC / Stanford) loss factor analysis on the power column alone, as a fallback "
+                "for the irradiance-based pipeline. Steps 2 and 3 are replaced by Solar Data "
+                "Tools' own cleaning and signal decomposition. The rate might be less accurate "
+                "than with the irradiance-based pipeline.",
+                ]),
+                _pkg_logo("sdt", height=22),
+            ], style={"display": "flex", "alignItems": "center", "gap": "14px",
+                      "fontSize": "12.5px", "lineHeight": "1.5", "color": INK_SOFT,
+                      "padding": "10px 15px", "borderRadius": "14px", "marginTop": "4px",
+                      "background": "rgba(79,139,255,0.08)",
+                      "border": "1px dashed rgba(79,139,255,0.45)"}),
         ],
     )
 
@@ -6082,19 +6447,20 @@ def cite_modal():
                 children=[
                     html.Div("REFERENCE", style={"fontSize": "12px", "fontWeight": 800, "letterSpacing": ".08em", "color": NAVY, "marginBottom": "10px"}),
                     html.P([
-                        html.Span("Li, B., Karin, T., Chen, X., & Jain, A. (2026). "),
-                        html.Em("PV Copilot: An LLM-empowered end-to-end tool for photovoltaic degradation analysis. "),
-                        html.Span("Lawrence Berkeley National Laboratory."),
+                        html.Span("B. Li and A. Jain, \u201cPV Copilot: A Large Language Model\u2013Enabled "
+                                  "Tool for End-to-End PV Degradation Analysis,\u201d in "),
+                        html.Em("2026 IEEE Photovoltaic Specialists Conference (PVSC)"),
+                        html.Span(", 2026."),
                     ], style={"margin": 0, "fontSize": "15px", "lineHeight": "1.7", "color": INK}),
                 ],
             ),
             html.Pre(
-                "@misc{pvcopilot2026,\n"
-                "  title   = {PV Copilot: An LLM-empowered end-to-end tool\n"
-                "             for PV degradation analysis},\n"
-                "  author  = {Li, Baojie and Karin, Todd and Chen, Xin and Jain, Anubhav},\n"
-                "  year    = {2026},\n"
-                "  institution = {Lawrence Berkeley National Laboratory}\n}",
+                "@inproceedings{li2026pvcopilot,\n"
+                "  title     = {PV Copilot: A Large Language Model--Enabled Tool\n"
+                "               for End-to-End PV Degradation Analysis},\n"
+                "  author    = {Li, Baojie and Jain, Anubhav},\n"
+                "  booktitle = {2026 IEEE Photovoltaic Specialists Conference (PVSC)},\n"
+                "  year      = {2026}\n}",
                 style={
                     "margin": 0, "padding": "16px 18px", "borderRadius": "14px",
                     "background": "rgba(15,23,42,0.96)", "color": "#dbe7ff",
@@ -6137,6 +6503,25 @@ def team_modal():
 
 
 _CHANGELOG = [
+    ("v1.7", "2026-12-17", [
+        "Data correction in Step 1: records are cut at long data gaps and lasting level shifts, "
+        "with a rate for each segment (switch on the result card); cuts can be edited by hand "
+        "in Advanced mode",
+        "Lasting drops of 4–10 % are not cut but shown as a potential level shift "
+        "(blue dotted line), with a Cut here button in Advanced mode",
+        "Extra filters in Step 2: snow / frost days, low sun elevation and fault periods, "
+        "suggested by fixed rules or the LLM, with values you can change",
+        "One Estimate values button for all filter thresholds; filters shown as cards, "
+        "settings two per row",
+        "Clearer filtering charts: shares in the legends, snow days and fault periods as bands",
+    ]),
+    ("v1.6", "2026-11-08", [
+        "AI model menu (top-right of Simple and Advanced Step 1): GPT-5.4 mini by default, "
+        "or Claude Opus 5.5 for column mapping and AI diagnosis",
+        "Faster, more reliable column mapping, with tips when it can't find a column",
+        "Shorter, more focused AI diagnosis; chat assistant upgraded to GPT-5.4 mini",
+        "Run log: see what went wrong in your session",
+    ]),
     ("v1.5", "2026-10-14", [
         "Much faster, especially with many users",
         "Instant \u201cUploading data\u2026\u201d indicator",
@@ -6384,6 +6769,200 @@ def download_example_csv(n_clicks):
                                index=False)
 
 
+# =============================================================================
+# RUN LOG window -- a quiet "Run log" link at the bottom of the Analyze card
+# (both Simple and Advanced). Shows anything that went wrong in this session.
+# =============================================================================
+_RL_DANGER = "#c2410c"
+
+
+def _runlog_where_chip(where):
+    return html.Span(where, style={
+        "fontSize": "11.5px", "fontWeight": 700, "color": NAVY,
+        "background": "rgba(79,139,255,0.10)", "border": "1px solid rgba(79,139,255,0.20)",
+        "borderRadius": "999px", "padding": "2px 10px", "whiteSpace": "nowrap",
+        "overflow": "hidden", "textOverflow": "ellipsis", "maxWidth": "100%"})
+
+
+def _runlog_items():
+    entries = error_log.get()
+    if not entries:
+        return [html.Div([
+            html.Div("✓", style={
+                "width": "54px", "height": "54px", "borderRadius": "50%",
+                "display": "flex", "alignItems": "center", "justifyContent": "center",
+                "fontSize": "24px", "fontWeight": 800, "color": "#15803d",
+                "background": "radial-gradient(circle at 30% 30%, rgba(34,197,94,0.22), rgba(34,197,94,0.08))",
+                "border": "1px solid rgba(34,197,94,0.25)", "margin": "0 auto 12px"}),
+            html.Div("All clear", style={"fontSize": "15px", "fontWeight": 800, "color": INK}),
+            html.Div("Nothing went wrong in this session.",
+                     style={"fontSize": "12.5px", "color": INK_SOFT, "marginTop": "4px"}),
+        ], style={"textAlign": "center", "padding": "28px 10px 18px"})]
+
+    items = []
+    for i, e in enumerate(entries):
+        last = i == len(entries) - 1
+        items.append(html.Div([
+            # timeline rail
+            html.Div([
+                html.Div(style={
+                    "width": "10px", "height": "10px", "borderRadius": "50%",
+                    "background": _RL_DANGER, "boxShadow": "0 0 0 4px rgba(194,65,12,0.12)",
+                    "marginTop": "6px"}),
+                html.Div(style={"flex": "1 1 auto", "width": "2px", "marginTop": "6px",
+                                "background": "transparent" if last else
+                                "linear-gradient(rgba(15,23,42,0.12), rgba(15,23,42,0.04))"}),
+            ], style={"display": "flex", "flexDirection": "column", "alignItems": "center",
+                      "flex": "0 0 14px"}),
+            # card
+            html.Div([
+                html.Div([
+                    _runlog_where_chip(e["where"]),
+                    html.Span(time.strftime("%H:%M:%S", time.localtime(e["t"])), style={
+                        "fontSize": "11.5px", "color": INK_SOFT, "fontFamily":
+                        "ui-monospace, SFMono-Regular, Menlo, monospace", "marginLeft": "auto"}),
+                ], style={"display": "flex", "alignItems": "center", "gap": "8px", "minWidth": 0}),
+                html.Div([
+                    html.Span(e["type"], style={"fontWeight": 800, "color": _RL_DANGER,
+                                                "marginRight": "6px"}),
+                    html.Span(e["message"], style={"color": INK}),
+                ], style={"fontSize": "13px", "lineHeight": "1.55", "margin": "8px 0 2px",
+                          "whiteSpace": "pre-wrap", "wordBreak": "break-word"}),
+                html.Details([
+                    html.Summary("Technical details", style={
+                        "fontSize": "12px", "fontWeight": 700, "color": NAVY,
+                        "cursor": "pointer", "marginTop": "6px", "userSelect": "none"}),
+                    html.Pre(e["traceback"], style={
+                        "fontSize": "11px", "lineHeight": "1.5", "maxHeight": "280px",
+                        "overflow": "auto", "margin": "8px 0 0", "padding": "12px 14px",
+                        "borderRadius": "12px", "background": "#0f172a", "color": "#e2e8f0",
+                        "fontFamily": "ui-monospace, SFMono-Regular, Menlo, monospace",
+                        "whiteSpace": "pre-wrap", "wordBreak": "break-word"}),
+                ]) if e.get("traceback") else None,
+            ], style={
+                "flex": "1 1 auto", "minWidth": 0, "padding": "12px 14px",
+                "marginBottom": "12px", "borderRadius": "16px",
+                "background": "linear-gradient(135deg, rgba(255,255,255,0.92), rgba(255,255,255,0.70))",
+                "border": "1px solid rgba(255,255,255,0.9)",
+                "boxShadow": "0 6px 20px rgba(30,58,120,0.08)"}),
+        ], style={"display": "flex", "gap": "12px", "alignItems": "stretch"}))
+    return items
+
+
+def _runlog_pill_btn(label, bid, primary=False):
+    return html.Button(label, id=bid, n_clicks=0, style={
+        "padding": "6px 14px", "borderRadius": "999px", "fontSize": "12.5px",
+        "fontWeight": 700, "cursor": "pointer",
+        "color": "white" if primary else NAVY,
+        "background": "linear-gradient(135deg, #4f8bff, #2f6bf0)" if primary else
+        "rgba(255,255,255,0.85)",
+        "border": "none" if primary else "1px solid rgba(79,139,255,0.30)",
+        "boxShadow": "0 4px 12px rgba(47,107,240,0.25)" if primary else "none"})
+
+
+def _runlog_summary():
+    entries = error_log.get()
+    n = len(entries)
+    chips = [html.Span(f"{n} issue{'s' if n != 1 else ''}", style={
+        "fontSize": "12px", "fontWeight": 800, "padding": "4px 12px", "borderRadius": "999px",
+        "color": _RL_DANGER if n else "#15803d",
+        "background": "rgba(194,65,12,0.08)" if n else "rgba(34,197,94,0.10)"})]
+    if n:
+        chips.append(html.Span("latest " + time.strftime("%H:%M:%S", time.localtime(entries[0]["t"])),
+                               style={"fontSize": "12px", "color": INK_SOFT}))
+    return chips
+
+
+def errors_modal():
+    return _modal_shell(
+        "Run log",
+        "Under the hood.",
+        "Anything that didn't go to plan in this session, Simple and Advanced, newest "
+        "first. Visible only in your browser; reset when the server restarts.",
+        [
+            html.Div([
+                html.Div(_runlog_summary(), id="errlog-summary",
+                         style={"display": "flex", "alignItems": "center", "gap": "10px"}),
+                html.Div([
+                    _runlog_pill_btn("↻ Refresh", "errlog-refresh-btn", primary=True),
+                    _runlog_pill_btn("Clear", "errlog-clear-btn"),
+                ], style={"display": "flex", "gap": "8px", "marginLeft": "auto"}),
+            ], style={"display": "flex", "alignItems": "center", "flexWrap": "wrap",
+                      "gap": "10px", "marginBottom": "16px"}),
+            html.Div(_runlog_items(), id="errlog-list",
+                     style={"maxHeight": "60vh", "overflowY": "auto", "paddingRight": "4px"}),
+        ],
+    )
+
+
+@app.callback(
+    Output("errlog-list", "children"),
+    Output("errlog-summary", "children"),
+    Input("errlog-refresh-btn", "n_clicks"),
+    Input("errlog-clear-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+def errlog_refresh_or_clear(_refresh, _clear):
+    if ctx.triggered_id == "errlog-clear-btn":
+        error_log.clear()
+    return _runlog_items(), _runlog_summary()
+
+
+# Quiet text link at the bottom-right of the Analyze card.
+_runlog_link = html.Div(
+    html.Button(
+        "Run log",
+        id={"type": "pvc-main-nav", "index": "errors"}, n_clicks=0,
+        title="What happened in this session",
+        className="pvc-runlog-link",
+        style={"background": "rgba(255,255,255,0.45)",
+               "border": "1px solid rgba(79,139,255,0.16)", "borderRadius": "999px",
+               "padding": "4px 12px", "fontSize": "11.5px", "fontWeight": 600,
+               "letterSpacing": "0.02em", "color": INK_SOFT, "opacity": 0.6,
+               "cursor": "pointer"},
+    ),
+    style={"display": "flex", "justifyContent": "flex-end", "marginTop": "18px",
+           "marginBottom": "-14px"},
+)
+
+
+@app.callback(
+    Output("llm-choice-store", "data"),
+    Output({"type": "llm-current", "where": ALL}, "children"),
+    Output({"type": "llm-opt", "where": ALL, "value": ALL}, "className"),
+    Input("llm-choice-store", "data"),
+    Input({"type": "llm-opt", "where": ALL, "value": ALL}, "n_clicks"),
+)
+def sync_llm_choice(stored, _clicks):
+    """Keeps both menus and the remembered choice in sync and tells the server
+    (runs on page load too, so a remembered choice applies)."""
+    tid = ctx.triggered_id
+    if isinstance(tid, dict) and ctx.triggered and ctx.triggered[0]["value"]:
+        choice = tid["value"]
+    else:
+        choice = stored
+    choice = llm_choice.set_choice(choice)
+    return (choice,
+            [_LLM_LABEL[choice]] * len(ctx.outputs_list[1]),
+            ["pvc-llm-item" + (" is-on" if o["id"]["value"] == choice else "")
+             for o in ctx.outputs_list[2]])
+
+
+# Close the menu right after a pick (the <details> element stays open otherwise).
+app.clientside_callback(
+    """
+    function() {
+        document.querySelectorAll('details.pvc-llm-menu[open]')
+            .forEach(function(d) { d.removeAttribute('open'); });
+        return window.dash_clientside.no_update;
+    }
+    """,
+    Output("llm-menu-dummy", "data"),
+    Input({"type": "llm-opt", "where": ALL, "value": ALL}, "n_clicks"),
+    prevent_initial_call=True,
+)
+
+
 def render_modal(view):
     return {
         "whatsnew": whatsnew_modal,
@@ -6391,6 +6970,7 @@ def render_modal(view):
         "cite": cite_modal,
         "methods": methods_modal,
         "datareq": datareq_modal,
+        "errors": errors_modal,
     }.get(view, lambda: None)()
 
 
@@ -6408,6 +6988,14 @@ _page_body = html.Div([
     ]),
     # Hidden stores (unchanged)
     dcc.Store(id="mapped-vars-store",     data={}),  # memory: a page refresh starts clean
+    # Step-1 segment check of the Advanced run: the check's suggestion (with the
+    # daily series for the chart), the cuts being edited, and what is applied
+    # (read by Step 3)
+    dcc.Store(id="seg-suggest-store",     data={}),
+    dcc.Store(id="seg-draft-store",       data=[]),
+    dcc.Store(id="segmentation-store",    data={}),
+    dcc.Store(id="seg-resize-dummy"),
+    dcc.Store(id="seg-s1-active", data="all"),   # segment shown on the Step-1 chart
     # Available column names of the currently-loaded dataset, used to
     # populate the editable variable-mapping dropdowns in Advanced Step 1.
     dcc.Store(id="data-columns-store",    data=[]),  # memory: a page refresh starts clean
@@ -6514,6 +7102,10 @@ _page_body = html.Div([
 
     # The top navigation controls a single shared pop-up surface.
     dcc.Store(id="pvc-main-modal-view", data=None),
+    # AI model for column mapping + AI diagnosis. "memory": every page load
+    # starts on the default (Claude Haiku 5.5); a switch to Opus lasts for the visit.
+    dcc.Store(id="llm-choice-store", storage_type="memory", data="gpt"),
+    dcc.Store(id="llm-menu-dummy"),
     html.Div(id="pvc-main-modal-root", style={"position": "relative", "zIndex": 6000}),
 
     # Floating assistant: the pill remains fixed at the lower-right and opens
@@ -6587,6 +7179,9 @@ _page_body = html.Div([
                                                 id="advanced-mode-wrap",
                                                 style={"display": "none"},
                                             ),
+
+                                            # Quiet "Run log" link (both modes).
+                                            _runlog_link,
                                         ],
                                         id="analyze-section-card",
                                         className="glass rise pvc-analyze-card is-hidden",
@@ -6872,7 +7467,8 @@ def fill_coordinates_from_city(city_value):
 def select_filter_tab(_clicks):
     trigger = ctx.triggered_id
     active = trigger.get("key") if isinstance(trigger, dict) else _FILTER_TAB_DEFAULT
-    keys = [k for k, *_rest in FILTER_TABS]   # FILTER_TABS order == layout order
+    keys = ([k for k, *_rest in FILTER_TABS]   # layout order: mandatory, then extra
+            + [t for t, *_rest in XF_TABS])
     if active not in keys:
         active = _FILTER_TAB_DEFAULT
     return ([_filter_tab_style(k == active) for k in keys],
@@ -7220,10 +7816,8 @@ def show_analyze_filename(filename):
 # ----------
 #   * Min irradiance threshold — 18% of the clear-sky irradiance peak (the
 #     98th-percentile irradiance), so only genuinely low-light samples are cut.
-#   * gamma (power temperature-coefficient) — the slope of a P/G-vs-(T-25)
-#     least-squares fit over well-lit points, i.e. how fast the array's
-#     apparent efficiency falls per degree C.  Needs a module-temperature
-#     column; skipped when absent.
+#   * gamma (power temperature-coefficient) — not estimated; kept at the
+#     -0.004 default (fitting it from P/G vs temperature biased field rates).
 #   * Min power / irradiance ratio — 40% of the 2nd-percentile daytime P/G, a
 #     floor set safely below the operating cloud that still catches dead or
 #     badly-derated points.
@@ -7259,34 +7853,21 @@ def estimate_filter_params(df, mapping):
     ratio = (pwr / irr)[lit]
     ratio = ratio[np.isfinite(ratio)]
 
-    # 2) gamma from a P/G-vs-temperature fit
-    tkey = mapping.get("Module temperature")
-    if tkey and tkey in df.columns:
-        try:
-            temp = pd.to_numeric(df[tkey], errors="coerce")
-            m = lit & np.isfinite(temp)
-            r = (pwr[m] / irr[m]).to_numpy()
-            t = (temp[m] - 25.0).to_numpy()
-            good = np.isfinite(r) & np.isfinite(t)
-            r, t = r[good], t[good]
-            if len(r) >= 200 and (np.nanmax(t) - np.nanmin(t)) > 5:
-                A = np.vstack([t, np.ones_like(t)]).T
-                slope, intercept = np.linalg.lstsq(A, r, rcond=None)[0]
-                if intercept > 0:
-                    g_est = float(np.clip(slope / intercept, -0.006, -0.001))
-                    out["param-gamma"] = {
-                        "value": round(g_est, 4),
-                        "basis": "fit of P/G vs module temperature",
-                    }
-        except Exception:
-            pass
+    # 2) gamma is NOT fitted. A P/G-vs-(T-25) regression confounds temperature
+    #    with irradiance and soiling/season, and on the 23 field-validation
+    #    systems it often hit the -0.001 clip, under-correcting temperature
+    #    and biasing rates negative (mean abs. discrepancy 0.21 vs 0.14 %/yr
+    #    with gamma = -0.004). The form default (-0.004) is kept.
 
     # 3) Min power / irradiance ratio floor
     if len(ratio) >= 100:
         r_lo = float(np.nanpercentile(ratio, 2))
-        pr = float(np.clip(0.4 * r_lo, 0.005, 0.5))
+        # No fixed lower clip: P/G depends on the power unit and system size
+        # (a 5 kW array logged in kW sits near 0.005), so a fixed floor of
+        # 0.005 used to remove half of a healthy record.
+        pr = float(min(0.4 * r_lo, 0.5))
         out["param-power-ratio"] = {
-            "value": round(pr, 3),
+            "value": float(f"{pr:.3g}") if pr > 0 else 0.0,
             "basis": "40% of the 2nd-percentile daytime P/G",
         }
 
@@ -7322,12 +7903,37 @@ def _thinking_banner(message):
     Output("filter-autofill-note", "children", allow_duplicate=True),
     Output("filter-estimate-trigger", "data"),
     Input("filter-estimate-btn", "n_clicks"),
+    State("xf-method", "value"),
     prevent_initial_call=True,
 )
-def filter_estimate_show_thinking(n):
+def filter_estimate_show_thinking(n, method):
     if not n:
         return dash.no_update, dash.no_update
-    return _thinking_banner("Estimating thresholds from your data"), n
+    return (_thinking_banner("Estimating the filter values from your data"
+                             + (" (extra filters with the LLM)" if method == "llm" else "")), n)
+
+
+_FILTER_RUN_STATES = [
+    State("filter-options",      "value"),
+    State("mapped-vars-store",   "data"),
+    State("dataframe-store",     "data"),
+    State("param-gamma",         "value"),
+    State("param-irr-thresh",    "value"),
+    State("param-power-ratio",   "value"),
+    State("param-norm-lower",    "value"),
+    State("param-norm-upper-pct","value"),
+    State("param-iqr-multiplier","value"),
+    State("param-cs-csi",        "value"),
+    State("param-cs-energy",     "value"),
+    State("param-cs-lat",        "value"),
+    State("param-cs-lon",        "value"),
+    State("param-cs-tilt",       "value"),
+    State("param-cs-azimuth",    "value"),
+    State("downsample-note",     "data"),
+    State("session-cache-meta",  "data"),
+]
+_XF_FORM_IDS = ["xf-cb-snow", "xf-cb-elevation", "xf-cb-faults", "xf-snow-rel", "xf-snow-tmod",
+                "xf-elev-deg", "xf-fault-periods"]
 
 
 @app.callback(
@@ -7335,86 +7941,62 @@ def filter_estimate_show_thinking(n):
     Output("param-gamma",          "value", allow_duplicate=True),
     Output("param-power-ratio",    "value", allow_duplicate=True),
     Output("param-iqr-multiplier", "value", allow_duplicate=True),
+    *[Output(c, "value", allow_duplicate=True) for c in _XF_FORM_IDS],
     Output("filter-autofill-note", "children", allow_duplicate=True),
     Input("filter-estimate-trigger", "data"),
-    State("dataframe-store",   "data"),
-    State("mapped-vars-store", "data"),
+    *_FILTER_RUN_STATES,
+    State("xf-method", "value"),
     prevent_initial_call=True,
 )
-def estimate_filters_from_data(trigger, df_json, mapping):
+def estimate_filters_from_data(trigger, *st):
+    """One "Estimate values" for both groups: the basic filters' thresholds
+    from the data, then the extra filters (rules or LLM) on the record those
+    thresholds keep. One success message lists what was set."""
     nu = dash.no_update
+    n_out = 4 + len(_XF_FORM_IDS)
     if not trigger:
-        return nu, nu, nu, nu, nu
-    time.sleep(1)  # keep the thinking banner visible for at least a beat
+        return (nu,) * (n_out + 1)
+    method, states = st[-1], list(st[:-1])
+    df_json, mapping = states[2], states[1]
 
-    def _note(children, tone="ok"):
-        color = "#475569" if tone == "warn" else INK_SOFT
-        return html.Div(children, className="pvcopilot-note-float-in",
-                        style={"fontSize": "12px", "color": color,
-                               "marginTop": "2px", "lineHeight": "1.55",
-                               "fontFamily": _HINT_FONT})
+    def _warn(text):
+        return status_callout([html.Strong("Values not estimated. "), text], tone="warning",
+                              margin_bottom="10px")
 
     if not df_json or not mapping:
-        return nu, nu, nu, nu, _note(
-            "Run prescreening (Step 1) first so the data columns are identified, "
-            "then click Estimate from data.", tone="warn")
+        return (nu,) * n_out + (_warn("Run prescreening (Step 1) first so the data columns are "
+                                      "identified, then click Estimate values."),)
     try:
         est = estimate_filter_params(_df_from_store(df_json), mapping)
     except Exception:
         est = {}
     if not est:
-        return nu, nu, nu, nu, _note(
-            "Couldn't estimate from this data \u2014 the estimator needs irradiance "
-            "and DC-power columns with enough daytime points.", tone="warn")
+        return (nu,) * n_out + (_warn("The estimator needs irradiance and DC-power columns with "
+                                      "enough daytime points."),)
 
-    labels = {"param-irr-thresh": "Min irradiance",
-              "param-gamma": "\u03b3",
-              "param-power-ratio": "Min P/G ratio",
-              "param-iqr-multiplier": "IQR k"}
+    labels = {"param-irr-thresh": "Min irradiance", "param-gamma": "\u03b3",
+              "param-power-ratio": "Min P/G ratio", "param-iqr-multiplier": "IQR k"}
     order = ["param-irr-thresh", "param-gamma", "param-power-ratio", "param-iqr-multiplier"]
     set_keys = [k for k in order if k in est]
-
-    note = html.Details(
-        [
-            html.Summary(
-                [
-                    html.Span("\u2726 ", style={"color": NAVY, "fontWeight": "800"}),
-                    html.Span("Estimated from data", style={"fontWeight": "700", "color": INK}),
-                    html.Span(
-                        f" \u2014 {len(set_keys)} threshold" + ("s" if len(set_keys) != 1 else "") + " set",
-                        style={"color": INK_SOFT}),
-                    html.Span("  \u203a how", style={"color": NAVY, "fontSize": "11px",
-                                                     "fontWeight": "700", "marginLeft": "6px"}),
-                ],
-                style={"cursor": "pointer", "fontSize": "12.5px", "listStyle": "none",
-                       "fontFamily": _HINT_FONT},
-            ),
-            html.Ul(
-                [
-                    html.Li([
-                        html.Strong(f"{labels[k]} = {est[k]['value']}"),
-                        html.Span(f" \u2014 {est[k]['basis']}", style={"color": INK_SOFT}),
-                    ]) for k in set_keys
-                ],
-                style={"margin": "6px 0 2px", "paddingLeft": "18px", "fontSize": "12px",
-                       "color": INK, "lineHeight": "1.65", "fontFamily": _HINT_FONT},
-            ),
-            html.Div("Clear-sky thresholds were left at their best-practice defaults.",
-                     style={"fontSize": "12px", "color": INK_SOFT, "fontFamily": _HINT_FONT,
-                            "marginTop": "2px"}),
-        ],
-        className="pvcopilot-note-float-in",
-        style={"marginTop": "6px", "padding": "10px 14px",
-               "background": "rgba(47,107,255,.06)",
-               "borderLeft": f"3px solid {NAVY}",
-               "borderRadius": "10px"},
-    )
 
     def _v(key):
         return est[key]["value"] if key in est else nu
 
-    return (_v("param-irr-thresh"), _v("param-gamma"),
-            _v("param-power-ratio"), _v("param-iqr-multiplier"), note)
+    # extra filters on the record the new thresholds keep
+    run_states = list(states)
+    for idx, key in ((3, "param-gamma"), (4, "param-irr-thresh"), (5, "param-power-ratio"),
+                     (8, "param-iqr-multiplier")):
+        if key in est:
+            run_states[idx] = est[key]["value"]
+    xf_form, xf_rows = _xf_estimate_form(run_states, method)
+    keymap = {"param-irr-thresh": "irr_thresh", "param-gamma": "gamma",
+              "param-power-ratio": "power_ratio", "param-iqr-multiplier": "iqr"}
+    used = {keymap[k]: est[k] for k in set_keys}
+    used["csi"] = {"value": states[9] if states[9] is not None else 0.15, "basis": "rdtools default"}
+    note = _auto_filter_note(used, xf_rows, title="Estimated from data")
+    form = [xf_form[c] if xf_form else nu for c in _XF_FORM_IDS]
+    return (_v("param-irr-thresh"), _v("param-gamma"), _v("param-power-ratio"),
+            _v("param-iqr-multiplier"), *form, note)
 
 
 # =============================================================================
@@ -7423,6 +8005,13 @@ def estimate_filters_from_data(trigger, df_json, mapping):
 @app.callback(
     Output("data-filter-output",  "children"),
     Output("dataframe-filtered",  "data"),
+    # Auto mode writes the thresholds it actually used back into the form.
+    Output("param-irr-thresh",     "value", allow_duplicate=True),
+    Output("param-gamma",          "value", allow_duplicate=True),
+    Output("param-power-ratio",    "value", allow_duplicate=True),
+    Output("param-iqr-multiplier", "value", allow_duplicate=True),
+    Output("param-cs-csi",         "value", allow_duplicate=True),
+    Output("filter-autofill-note", "children", allow_duplicate=True),
 
     Input("filter-btn",          "n_clicks"),
     Input("upload-data",         "filename"),
@@ -7445,15 +8034,93 @@ def estimate_filters_from_data(trigger, df_json, mapping):
     State("param-cs-azimuth",    "value"),
     State("downsample-note",     "data"),    # DOWNSIZE: reminder banner
     State("session-cache-meta",  "data"),
+    State("filter-auto-params",  "value"),
+    State("xf-cb-snow",          "value"),
+    State("xf-cb-elevation",     "value"),
+    State("xf-cb-faults",        "value"),
+    State("xf-snow-rel",         "value"),
+    State("xf-snow-tmod",        "value"),
+    State("xf-elev-deg",         "value"),
+    State("xf-fault-periods",    "value"),
+    State("xf-method",           "value"),
 
     prevent_initial_call=True
 )
 def run_filter(filter_clicks, upload_clicks, *args):
+    autofill = {}
+    out = _run_filter_impl(filter_clicks, upload_clicks, *args, _autofill=autofill)
+    extra = autofill.get("outputs") or ((dash.no_update,) * 6)
+    return list(out) + list(extra)
+
+
+# Auto mode: progressively looser settings, tried in order until enough points
+# survive. Each entry scales / replaces the estimated thresholds.
+_AUTO_FILTER_LADDER = [
+    dict(irr=1.0,  ratio=1.0,  iqr=None, csi=None),   # as estimated
+    dict(irr=0.67, ratio=0.5,  iqr=2.0,  csi=0.20),
+    dict(irr=0.4,  ratio=0.25, iqr=3.0,  csi=0.30),
+    dict(irr=0.2,  ratio=0.1,  iqr=5.0,  csi=0.45),
+]
+
+
+def _auto_filter_min_keep(n_total):
+    """Enough points for the degradation step: 1% of the record, at least 100."""
+    return max(100, int(0.01 * n_total))
+
+
+def _auto_filter_enough(df_filtered, mask):
+    """Auto mode stops loosening once the kept points are enough for the
+    degradation step: the point count above, spread over at least 60 days."""
+    mask = np.asarray(mask, dtype=bool)
+    if int(mask.sum()) < _auto_filter_min_keep(len(df_filtered)):
+        return False
+    try:
+        return len(pd.Index(df_filtered.index[mask].normalize().unique())) >= 60
+    except Exception:
+        return True
+
+
+def _auto_filter_note(used, xf_rows=None, title="Auto-estimated from data"):
+    """The thresholds (and extra filters) set from the data: one line each,
+    the value in bold and its basis in grey. `xf_rows` = [(text, basis)]."""
+    labels = [("irr_thresh", "Min irradiance"), ("gamma", "\u03b3"),
+              ("power_ratio", "Min P/G ratio"), ("iqr", "IQR k"), ("csi", "Clear-sky index tolerance")]
+    items = [html.Li([html.Strong(f"{lab} = {used[k]['value']}"),
+                      html.Span(f" \u2014 {used[k]['basis']}", style={"color": INK_SOFT})])
+             for k, lab in labels if k in used]
+    items += [html.Li([html.Strong(t), html.Span(f" \u2014 {basis}" if basis else "",
+                                                 style={"color": INK_SOFT})])
+              for t, basis in (xf_rows or [])]
+    return html.Details(
+        [
+            html.Summary(
+                [html.Span("\u2726 ", style={"color": NAVY, "fontWeight": "800"}),
+                 html.Span(title, style={"fontWeight": "700", "color": INK}),
+                 html.Span(f" \u2014 {len(items)} value" + ("s" if len(items) != 1 else "") + " set",
+                           style={"color": INK_SOFT}),
+                 html.Span("  \u203a how", style={"color": NAVY, "fontSize": "11px",
+                                                  "fontWeight": "700", "marginLeft": "6px"})],
+                style={"cursor": "pointer", "fontSize": "12.5px", "listStyle": "none",
+                       "fontFamily": _HINT_FONT}),
+            html.Ul(items, style={"margin": "6px 0 2px", "paddingLeft": "18px", "fontSize": "12px",
+                                  "color": INK, "lineHeight": "1.65", "fontFamily": _HINT_FONT}),
+        ],
+        open=True,
+        className="pvcopilot-note-float-in",
+        style={"marginTop": "6px", "padding": "10px 14px",
+               "background": "rgba(47,107,255,.06)",
+               "borderLeft": f"3px solid {NAVY}", "borderRadius": "10px"},
+    )
+
+
+def _run_filter_impl(filter_clicks, upload_clicks, *args, _autofill=None, _capture=None):
     # The first _N_EXAMPLES positional args are the example chips' n_clicks.
     (selected_filters, mapped_variables_dict, df_json,
      gamma, irr_thresh, power_ratio, norm_lower, norm_upper_pct, iqr_multiplier,
      cs_csi, cs_energy, cs_lat, cs_lon, cs_tilt, cs_azimuth,
-     downsample_note, cache_meta) = args[_N_EXAMPLES:]
+     downsample_note, cache_meta, auto_params, *_xf_args) = args[_N_EXAMPLES:]
+    _xf_args = (list(_xf_args) + [None] * 8)[:8]
+    auto_mode = bool(auto_params) and "auto" in (auto_params or [])
 
     trigger = ctx.triggered_id
 
@@ -7479,9 +8146,12 @@ def run_filter(filter_clicks, upload_clicks, *args):
     if _lock_reason is not None:
         return [_lock_reason, None]
 
-    irra_key = mapped_variables_dict["Irradiance"] if mapped_variables_dict else None
-    if irra_key is None or irra_key not in df.columns:
-        return [_no_data_alert("Irradiance column not found."), None]
+    irra_key = (mapped_variables_dict or {}).get("Irradiance")
+    if not _has_irradiance(df, mapped_variables_dict):
+        # Power only: every filter needs irradiance, so the data passes through
+        # unchanged and Step 3 runs Solar Data Tools (POWER ONLY section).
+        return list(_power_only_passthrough(df, mapped_variables_dict, cache_meta,
+                                            downsample_note))
 
     # Brief pause so Step 2 (Filter) reads as actively working.
     if trigger == "filter-btn":
@@ -7498,7 +8168,9 @@ def run_filter(filter_clicks, upload_clicks, *args):
     # The filtering LOGIC below is unchanged from the pre-S1 version.
     _counts = {"n_before": len(df)}   # for the result card's Filter summary
 
-    def _do_filter():
+    def _do_filter(gamma=gamma, irr_thresh=irr_thresh, power_ratio=power_ratio,
+                   iqr_multiplier=iqr_multiplier, cs_csi=cs_csi,
+                   selected_filters=selected_filters):
         _df = df
 
         # Basic value filter
@@ -7531,7 +8203,6 @@ def run_filter(filter_clicks, upload_clicks, *args):
             normal_idx, outlier_idx, cs_info = clear_sky_filter(
                 _df, irra_key,
                 csi_threshold=cs_csi if cs_csi is not None else 0.15,
-                day_fraction=cs_energy if cs_energy is not None else 0.5,
                 latitude=cs_lat, longitude=cs_lon,
                 tilt=cs_tilt, azimuth=cs_azimuth,
                 power_key=(mapped_variables_dict or {}).get("DC Power"),
@@ -7559,7 +8230,7 @@ def run_filter(filter_clicks, upload_clicks, *args):
             _n = len(_df_filtered) or 1
             _detail = ""
             if cs_info:
-                _detail = (f" \u2014 {cs_info['n_clear_days']}/{cs_info['n_days']} clear days, "
+                _detail = (f" \u2014 {cs_info['n_clear_points']:,}/{cs_info['n_daytime_points']:,} daytime points clear, "
                            f"{'pvlib Reno detector' if cs_info['method'] == 'reno' else 'rdtools clear-sky index'}; "
                            f"reference: {cs_info['reference']}")
             _filter_stats.append(
@@ -7595,8 +8266,70 @@ def run_filter(filter_clicks, upload_clicks, *args):
 
         return _df_filtered, alive, _filter_stats, removed_by
 
+    # ---- Auto mode: estimate the thresholds from the data, then loosen them
+    # step by step (internally, nothing is shown) until enough points survive.
+    _attempts = [dict(gamma=gamma, irr_thresh=irr_thresh, power_ratio=power_ratio,
+                      iqr_multiplier=iqr_multiplier, cs_csi=cs_csi)]
+    _used = None
+    if auto_mode:
+        try:
+            _est = estimate_filter_params(df, mapped_variables_dict) or {}
+        except Exception:
+            _est = {}
+        base_irr = _est.get("param-irr-thresh", {}).get("value", 300)
+        base_ratio = _est.get("param-power-ratio", {}).get("value", 0.02)
+        base_iqr = _est.get("param-iqr-multiplier", {}).get("value", 1.5)
+        base_gamma = _est.get("param-gamma", {}).get("value", gamma)
+        base_csi = 0.15
+        _attempts = []
+        for step in _AUTO_FILTER_LADDER:
+            _attempts.append(dict(
+                gamma=base_gamma,
+                irr_thresh=int(max(50, round(base_irr * step["irr"] / 10.0) * 10)),
+                power_ratio=round(max(0.002, base_ratio * step["ratio"]), 4),
+                iqr_multiplier=max(base_iqr, step["iqr"]) if step["iqr"] else base_iqr,
+                cs_csi=max(base_csi, step["csi"]) if step["csi"] else base_csi))
+        # last resorts, independent of the estimate (which may itself be off):
+        # fixed loose thresholds, then the same without the clear-sky filter
+        _loose = dict(gamma=base_gamma, irr_thresh=50, power_ratio=0.0,
+                      iqr_multiplier=5.0, cs_csi=0.45)
+        _attempts.append(dict(_loose))
+        _attempts.append(dict(_loose, selected_filters=[
+            x for x in (selected_filters or []) if x != "clearsky"]))
+        _basis = {k: v.get("basis") for k, v in (
+            ("irr_thresh", _est.get("param-irr-thresh", {})),
+            ("gamma", _est.get("param-gamma", {})),
+            ("power_ratio", _est.get("param-power-ratio", {})),
+            ("iqr", _est.get("param-iqr-multiplier", {})))}
+
     try:
-        df_filtered, current_mask, filter_stats, removed_by = _run_with_timeout(_do_filter)
+        _result = None
+        for _i, _p in enumerate(_attempts):
+            _r = _run_with_timeout(lambda: _do_filter(**_p))
+            _result, _used = _r, _p
+            if not auto_mode or _auto_filter_enough(_r[0], _r[1]):
+                break
+        df_filtered, current_mask, filter_stats, removed_by = _result
+        if auto_mode and _used is not None:
+            gamma, irr_thresh, power_ratio = _used["gamma"], _used["irr_thresh"], _used["power_ratio"]
+            selected_filters = _used.get("selected_filters", selected_filters)
+            iqr_multiplier, cs_csi = _used["iqr_multiplier"], _used["cs_csi"]
+            _tuned = _used is not _attempts[0]
+            _b = lambda k, fallback: (_basis.get(k) if (_basis.get(k) and not _tuned) else fallback)
+            _info = {
+                "irr_thresh": {"value": irr_thresh, "basis": _b("irr_thresh", "estimated from data")},
+                "gamma": {"value": gamma, "basis": _b("gamma", "fit of P/G vs module temperature"
+                                                      if _basis.get("gamma") else "default")},
+                "power_ratio": {"value": power_ratio, "basis": _b("power_ratio", "estimated from data")},
+                "iqr": {"value": iqr_multiplier, "basis": _b("iqr", "estimated from data")},
+            }
+            if "clearsky" in (selected_filters or []):
+                _info["csi"] = {"value": cs_csi, "basis": ("rdtools default" if not _tuned
+                                                           else "estimated from data")}
+            if _autofill is not None:
+                _autofill["info"] = _info
+                _autofill["outputs"] = (irr_thresh, gamma, power_ratio, iqr_multiplier, cs_csi,
+                                        _auto_filter_note(_info))
     except FutureTimeout:
         return [_no_data_alert("Filtering is taking longer than expected — something may be wrong "
                                "with your data. Check the file's formatting and columns, then try again."),
@@ -7604,6 +8337,47 @@ def run_filter(filter_clicks, upload_clicks, *args):
     except Exception as e:
         usage_log.note_error(e)  # log handled error (class name only)
         return [_no_data_alert(f"Filtering step failed: {e}"), None]
+
+    # The "Extra filters" button only needs the record after the basic filters.
+    if _capture is not None:
+        _capture.update(df=df_filtered, kept=np.asarray(current_mask, bool),
+                        lat=cs_lat if (cs_lat not in (None, "") and cs_lon not in (None, "")) else None)
+        return ["", None]
+
+    # ---- extra filters (snow / frost days, low sun, fault periods): the values
+    # set in the panel; in auto mode suggested first (rules or LLM) and written back.
+    _xf_info = None
+    try:
+        _lat = cs_lat if (cs_lat not in (None, "") and cs_lon not in (None, "")) else None
+        _geo = (cache_meta or {}).get("orig_path")
+        _xf_vals, _xf_bad = _xf_values_from_form(*_xf_args[:7])
+        _sugg = None
+        if auto_mode:
+            _sugg = _xf_suggest(df_filtered, current_mask, mapped_variables_dict, lat=_lat,
+                                geo_path=_geo, method=_xf_args[7])
+            if _autofill is not None and _autofill.get("outputs") and _autofill.get("info"):
+                _autofill["outputs"] = tuple(_autofill["outputs"][:5]) + (
+                    _auto_filter_note(_autofill["info"], _xf_note_rows(_sugg)),)
+            if _sugg.get("values"):
+                _xf_vals, _xf_bad = _sugg["values"], []
+                for _cid, _val in _xf_form_from_values(_xf_vals).items():
+                    try:
+                        _set_props(_cid, {"value": _val})
+                    except Exception:
+                        pass
+        _xf_info, _xf_masks, _xf_after = _xf_apply(df_filtered, current_mask, mapped_variables_dict,
+                                                  _xf_vals, lat=_lat, geo_path=_geo)
+        if _xf_info.get("checked") and not _xf_info.get("skipped"):
+            if _sugg:
+                _xf_info["suggested"] = {k: _sugg.get(k) for k in ("suggested_by", "reasons", "note")}
+            _xf_info["notes"] = list(_xf_info.get("notes") or []) + [
+                f"Fault period line not understood: {b}" for b in _xf_bad]
+            for _k, _m in _xf_masks.items():
+                removed_by["xf-" + _k] = _m
+            current_mask = _xf_after
+            filter_stats = list(filter_stats) + _xf_stat_lines(_xf_info)
+    except Exception as e:
+        usage_log.note_error(e)
 
     normal_indices  = df_filtered.index[current_mask]
     outlier_indices = df_filtered.index[~current_mask]
@@ -7636,6 +8410,9 @@ def run_filter(filter_clicks, upload_clicks, *args):
         ("clearsky",       "Clear-sky removed",      "#a9c5e8"),
         ("low-irra-power", "Low-irradiance removed", "#f6ccb1"),
         ("outlier",        "IQR-outlier removed",    "#d9d9d9"),
+        ("xf-snow",        "Snow / frost days removed", "#c4b5fd"),
+        ("xf-elevation",   "Low sun removed",           "#fcd34d"),
+        ("xf-faults",      "Fault periods removed",     "#fda4af"),
     ]
     _HQ_COLOR = "#1170c0"
     filter_breakdown = []
@@ -7653,25 +8430,36 @@ def run_filter(filter_clicks, upload_clicks, *args):
     # spraying leader lines outside the donut (exact values remain on hover
     # and in the legend).
     _pct = lambda n: (n / n_total * 100) if n_total else 0
+    _pct_txt = lambda n: ("0%" if not n else "<0.1%" if _pct(n) < 0.1 else f"{_pct(n):.1f}%")
+    _pie_n = [n_good] + [len(_i) for _lbl, _c, _i in filter_breakdown]
+    _pie_lbl = ["High-quality"] + [lbl for lbl, _c, _i in filter_breakdown]
     pie_fig = go.Figure(data=[go.Pie(
-        labels=["High-quality"] + [lbl for lbl, _c, _i in filter_breakdown],
-        values=[n_good] + [len(_i) for _lbl, _c, _i in filter_breakdown],
-        hole=0.62,
+        labels=[f"{l} ({_pct_txt(n)})" for l, n in zip(_pie_lbl, _pie_n)],
+        domain=dict(x=[0.0, 0.34], y=[0.0, 1.0]),
+        values=_pie_n,
+        hole=0.58,
         marker=dict(colors=[_HQ_COLOR] + [c for _lbl, c, _i in filter_breakdown],
                     line=dict(color="#ffffff", width=1)),
-        textinfo="percent",
-        textposition="inside",
+        # one size for every label: inside when it fits, outside when not,
+        # none for slices under 1 % (their share is in the legend)
+        text=[f"{_pct(n):.1f}%" if _pct(n) >= 1 else "" for n in _pie_n],
+        textinfo="text",
+        textposition="auto",
         insidetextorientation="horizontal",
-        texttemplate="%{percent:.1%}",
-        hoverinfo="label+percent+value",
+        textfont=dict(size=12, family="Arial"),
+        insidetextfont=dict(size=12, family="Arial"),
+        outsidetextfont=dict(size=12, family="Arial", color=INK),
+        hovertemplate="%{label}: %{value:,} points<extra></extra>",
         automargin=True,
         sort=False,
     )])
     pie_fig.update_layout(
-        height=180,
-        margin=dict(t=20, b=20, l=10, r=10),
+        height=200,
+        margin=dict(t=24, b=24, l=24, r=10),
+        uniformtext=dict(minsize=12, mode="show"),
         showlegend=True,
-        legend=dict(orientation="v", yanchor="middle", y=0.5, xanchor="left", x=1.05, font=dict(size=13, family="Arial")),
+        legend=dict(orientation="v", yanchor="middle", y=0.5, xanchor="left", x=0.38,
+                    font=dict(size=12, family="Arial")),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         font=dict(family="Arial", color=INK),
@@ -7680,36 +8468,44 @@ def run_filter(filter_clicks, upload_clicks, *args):
     # Scatter plot — high-quality points plus one trace per filter's removals.
     # Each legend entry carries the filter's share of all points.
     scatter_fig = go.Figure()
+    _band_keys = {"Snow / frost days removed", "Fault periods removed"}
     for label, color, idx in filter_breakdown:
+        if label in _band_keys:
+            continue          # drawn as bands below
         scatter_fig.add_trace(go.Scattergl(
             x=df_filtered.loc[idx].index,
             y=df_filtered.loc[idx]["norm"],
             mode="markers",
             marker=dict(size=4, opacity=0.5, color=color),
-            name=f"{label} ({_pct(len(idx)):.1f}%)",
+            name=f"{label} ({_pct_txt(len(idx))})",
         ))
     scatter_fig.add_trace(go.Scattergl(
         x=df_filtered.loc[normal_indices].index,
         y=df_filtered.loc[normal_indices]["norm"],
         mode="markers",
         marker=dict(size=4, opacity=0.6, color=_HQ_COLOR),
-        name=f"High-quality ({_pct(n_good):.1f}%)"
+        name=f"High-quality ({_pct_txt(n_good)})"
     ))
     scatter_fig.update_layout(
         title=dict(text="Normalized Power Over Time", font=dict(family="Arial", size=18, color=INK), x=0, xanchor="left"),
         xaxis_title="Date",
         yaxis_title="Normalized Power",
         template="plotly_white",
-        margin=dict(l=50, r=150, t=50, b=40),
-        height=320,
-        legend=dict(orientation="v", yanchor="top", y=1, xanchor="left", x=1.02,
+        margin=dict(l=50, r=20, t=50, b=40),
+        height=380,
+        legend=dict(orientation="h", yanchor="top", y=-0.2, xanchor="left", x=0,
                     itemsizing="constant", font=dict(size=12, family="Arial")),
+
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
         font=dict(family="Arial", color=INK),
     )
-    scatter_fig.update_xaxes(showgrid=True, gridcolor=BORDER, zeroline=False)
-    scatter_fig.update_yaxes(showgrid=True, gridcolor=BORDER, zeroline=False)
+    _grid = "rgba(105,135,180,0.22)"
+    scatter_fig.update_xaxes(showgrid=True, gridcolor=_grid, zeroline=False,
+                             showline=True, linecolor="rgba(105,135,180,0.35)")
+    scatter_fig.update_yaxes(showgrid=True, gridcolor=_grid, zeroline=False,
+                             showline=True, linecolor="rgba(105,135,180,0.35)")
+    _xf_bands(scatter_fig, _xf_info, removed_by, n_total)
     # Frame the bulk of the data (and every high-quality point) rather than
     # the single worst spike — e.g. a sensor glitch at 7,000 on a series that
     # lives at ~1,000 otherwise flattens everything into one line.
@@ -7777,7 +8573,7 @@ def run_filter(filter_clicks, upload_clicks, *args):
     filter_layout = html.Div([
         html.Div([
             html.Div(summary_block, style={"flex": "1", "minWidth": "180px"}),
-            html.Div(dcc.Graph(figure=pie_fig, config={"displayModeBar": False}), style={"flex": "1", "minWidth": "240px"}),
+            html.Div(dcc.Graph(figure=pie_fig, config={"displayModeBar": False}), style={"flex": "2.2", "minWidth": "460px"}),
         ], style={"display": "flex", "gap": "20px", "flexWrap": "wrap", "marginBottom": "16px"}),
         # Trend figure sits inside its own white rounded card, matching the
         # per-panel cards on the PVPRO results page.
@@ -7826,7 +8622,7 @@ def run_filter(filter_clicks, upload_clicks, *args):
                           "power_ratio": power_ratio, "norm_lower": norm_lower,
                           "norm_upper_pct": norm_upper_pct,
                           "iqr": iqr_multiplier if iqr_multiplier is not None else 1.5},
-        "clearsky": {"csi_threshold": cs_csi, "day_fraction": cs_energy,
+        "clearsky": {"csi_threshold": cs_csi,
                      "latitude": cs_lat, "longitude": cs_lon,
                      "tilt": cs_tilt, "azimuth": cs_azimuth},
         "downsize_factor": _ds_factor,
@@ -7839,7 +8635,11 @@ def run_filter(filter_clicks, upload_clicks, *args):
             + [{"label": {"clearsky": "Clear-sky filter", "low-irra-power": "Low irradiance / power",
                           "outlier": "IQR outliers"}[k],
                 "removed": int(np.asarray(removed_by[k]).sum())}
-               for k in ("clearsky", "low-irra-power", "outlier") if k in removed_by]),
+               for k in ("clearsky", "low-irra-power", "outlier") if k in removed_by]
+            + [{"label": _XF_LABELS[k], "removed": int(np.asarray(removed_by["xf-" + k]).sum()),
+                "group": "extra"} for k in _XF_KEYS if "xf-" + k in removed_by]),
+        "xf_info": _xf_store(_xf_info),
+        "extra_filters": _xf_export(_xf_info),
         # The frame the script starts from: the pre-downsize original when
         # the data was downsized, otherwise the loaded frame itself.
         "input_path": ((cache_meta or {}).get("orig_path") if _ds_factor else None)
@@ -8062,14 +8862,15 @@ def _build_multi_method_layout(results, daily_data, start_date, end_date,
             html.Div(className="pvc-advanced-result-chart-card", children=[
                 html.Div("Annual degradation rate — method comparison",
                          className="pvc-advanced-result-kicker"),
-                dcc.Graph(figure=bar_fig, config={"displayModeBar": False, "responsive": True}),
+                dcc.Graph(figure=bar_fig, style={"height": "310px"},
+                          config={"displayModeBar": False, "responsive": True}),
             ]),
         ]),
         html.Div(className="pvc-advanced-result-chart-card pvc-advanced-multi-trend", children=[
             html.Div("Power trend — all selected methods",
                      className="pvc-advanced-result-kicker"),
             dcc.Graph(
-                figure=combined,
+                figure=combined, style={"height": "390px"},
                 config={"displaylogo": False, "scrollZoom": True,
                         "modeBarButtonsToRemove": ["select2d", "lasso2d"],
                         "responsive": True},
@@ -8089,6 +8890,22 @@ def _build_multi_method_layout(results, daily_data, start_date, end_date,
     Output("degradation-result-store", "data"),
     Output("pvpro-job", "data", allow_duplicate=True),
     Output("pvpro-poll-interval", "disabled", allow_duplicate=True),
+    # PVPRO fields still at their defaults are estimated from the data at run
+    # time; these write the values actually used back into the form (same
+    # highlight / blue dot / note as "Estimate from data").
+    Output("param-pvpro-mps",       "value", allow_duplicate=True),
+    Output("param-pvpro-ps",        "value", allow_duplicate=True),
+    Output("param-pvpro-days",      "value", allow_duplicate=True),
+    Output("param-pvpro-iters",     "value", allow_duplicate=True),
+    Output("param-pvpro-mps",       "style", allow_duplicate=True),
+    Output("param-pvpro-ps",        "style", allow_duplicate=True),
+    Output("param-pvpro-days",      "style", allow_duplicate=True),
+    Output("param-pvpro-iters",     "style", allow_duplicate=True),
+    Output("param-pvpro-mps-dot",   "style", allow_duplicate=True),
+    Output("param-pvpro-ps-dot",    "style", allow_duplicate=True),
+    Output("param-pvpro-days-dot",  "style", allow_duplicate=True),
+    Output("param-pvpro-iters-dot", "style", allow_duplicate=True),
+    Output("pvpro-autofill-note",   "children", allow_duplicate=True),
 
     Input("run-btn",              "n_clicks"),
     Input("upload-data",          "filename"),
@@ -8113,18 +8930,72 @@ def _build_multi_method_layout(results, daily_data, start_date, end_date,
     State("param-pvpro-tech",        "value"),
     State("param-pvpro-days",        "value"),
     State("param-pvpro-iters",       "value"),
+    State("dataframe-store",         "data"),   # unfiltered data for Solar Data Tools
+    State("session-cache-meta",      "data"),
+    State("segmentation-store",      "data"),   # Step-1 level-shift check
 
     prevent_initial_call=True
 )
-def analyze_uploaded_data_callback(
-        degradation_clicks, upload_clicks, *args):
+def analyze_uploaded_data_callback(degradation_clicks, upload_clicks, *args):
+    autofill = {}
+    out = _degradation_impl(degradation_clicks, upload_clicks, *args, _autofill=autofill)
+    extra = autofill.get("outputs") or ((dash.no_update,) * 13)
+    return list(out) + list(extra)
+
+
+def _pvpro_fill_defaults(df, mapping, cells, mps, ps, days, iters):
+    """Advanced PVPRO: estimate the fields the user left at their defaults
+    (modules per string = 1, parallel strings = 1, days / iterations = 14 / 12)
+    from the filtered data, the same way Simple mode and "Estimate from data"
+    do. A value the user changed is kept. Returns the values to use and the
+    13 form outputs (or None when nothing was estimated)."""
+    est_l, est_w = {}, {}
+    want_mps, want_ps = mps == 1, ps == 1
+    if want_mps or want_ps:
+        try:
+            e = _run_with_timeout(estimate_pvpro_params, df, mapping or {},
+                                  cells_in_series=cells, timeout=ANALYZE_TIMEOUT_S) or {}
+        except Exception:
+            e = {}
+        if want_mps and e.get("modules_per_string"):
+            est_l["modules_per_string"] = e["modules_per_string"]
+        if want_ps and e.get("parallel_strings"):
+            est_l["parallel_strings"] = e["parallel_strings"]
+    if (days, iters) == (14, 12):
+        try:
+            w = estimate_pvpro_windows(df, mapping or {}) or {}
+        except Exception:
+            w = {}
+        if w.get("days_per_run") and w.get("iterations_per_year"):
+            est_w = {k: w[k] for k in ("days_per_run", "iterations_per_year", "warning") if k in w}
+    if est_l.get("modules_per_string"):
+        mps = _pvnum(est_l["modules_per_string"]["value"], mps, int)
+    if est_l.get("parallel_strings"):
+        ps = _pvnum(est_l["parallel_strings"]["value"], ps, int)
+    if est_w:
+        days = _pvnum(est_w["days_per_run"]["value"], days, int)
+        iters = _pvnum(est_w["iterations_per_year"]["value"], iters, int)
+    if not est_l and not est_w:
+        return (mps, ps, days, iters), None
+    v, st, dt, note = _pvpro_estimate_outputs(
+        est_l, est_w, "Fields left at their defaults were estimated from the data for this run.")
+    nu = dash.no_update
+    # keep the styles of fields that were not estimated as they are
+    st = [x if val is not nu else nu for x, val in zip(st, v)]
+    dt = [x if val is not nu else nu for x, val in zip(dt, v)]
+    return (mps, ps, days, iters), (*v, *st, *dt, note)
+
+
+def _degradation_impl(
+        degradation_clicks, upload_clicks, *args, _autofill=None):
     # The first _N_EXAMPLES positional args are the example chips' n_clicks.
     (df_filtered_json, mapped_variables_dict, selected_metric,
      selected_stat_methods,
      yoy_window, yoy_iqr, hw_period,
      arima_p, arima_d, arima_q, arima_s, csd_period,
      pvpro_cells, pvpro_mps, pvpro_ps, pvpro_alphaisc,
-     pvpro_tech, pvpro_days, pvpro_iters) = args[_N_EXAMPLES:]
+     pvpro_tech, pvpro_days, pvpro_iters,
+     df_store_json, cache_meta, seg_store) = args[_N_EXAMPLES:]
 
     trigger = ctx.triggered_id
 
@@ -8140,7 +9011,34 @@ def analyze_uploaded_data_callback(
     df_filtered, _filter_export = _filtered_cache_load(df_filtered_json)
     if df_filtered is None:
         df_filtered = _df_from_store(df_filtered_json)
-    irra_key = mapped_variables_dict["Irradiance"] if mapped_variables_dict else None
+    irra_key = (mapped_variables_dict or {}).get("Irradiance")
+
+    # ---------- Power-only fallback: a file without irradiance cannot use the
+    # irradiance-based methods, so Solar Data Tools runs on the power column.
+    _no_irr = not _has_irradiance(df_filtered, mapped_variables_dict)
+    if _no_irr:
+        try:
+            # Full-resolution frame: the original before any downsizing.
+            _orig = (cache_meta or {}).get("orig_path")
+            df_raw = _session_cache_load(_orig) if _orig else None
+            if df_raw is None:
+                df_raw = _df_from_store_prefer_cache(df_store_json, cache_meta)
+        except Exception as e:
+            usage_log.note_error(e)
+            return [_no_data_alert(f"Could not load the data for Solar Data Tools: {e}"),
+                    "", False, "Calculate Degradation", {}, {}, True]
+        pk = (mapped_variables_dict or {}).get("DC Power")
+        if df_raw is None or not pk or pk not in df_raw.columns:
+            return [_no_data_alert("Power column not found."), "", False,
+                    "Calculate Degradation", {}, {}, True]
+        job_id = _sdt_launch_job(df_raw, pk, auto=True)
+        _pvpro_update_job(job_id, export_base=dict(_filter_export or {}, mapping=dict(
+            (_filter_export or {}).get("mapping") or mapped_variables_dict or {})))
+        _track(stage="degradation", mode="advanced", method=SDT_METHOD, status="started",
+               rows=len(df_raw))
+        return ["", _sdt_progress_ui({"phase": "prepare"}, 0), True, "Running Solar Data Tools…",
+                {}, {"job_id": job_id}, False]
+
     if irra_key is None or irra_key not in df_filtered.columns:
         return [_no_data_alert("Irradiance column not found."), "", False, "Calculate Degradation", {}, {}, True]
 
@@ -8151,15 +9049,23 @@ def analyze_uploaded_data_callback(
     # ---------- PVPRO: long-running, so launch in a thread and let a polling
     # ---------- callback render the result when it's ready.
     if selected_metric == "PVPRO":
-        # Snapshot all the user-controlled params into kwargs.
+        # Snapshot all the user-controlled params into kwargs. Fields still at
+        # their defaults are estimated from the data (see _pvpro_fill_defaults).
+        _cells_v = _pvnum(pvpro_cells, 60, int)
+        (_mps_v, _ps_v, _days_v, _iters_v), _auto = _pvpro_fill_defaults(
+            df_filtered, mapped_variables_dict, _cells_v,
+            _pvnum(pvpro_mps, 1, int), _pvnum(pvpro_ps, 1, int),
+            _pvnum(pvpro_days, 14, int), _pvnum(pvpro_iters, 12, int))
+        if _auto is not None and _autofill is not None:
+            _autofill["outputs"] = _auto
         pvpro_kwargs = dict(
-            cells_in_series     = _pvnum(pvpro_cells, 60, int),
-            modules_per_string  = _pvnum(pvpro_mps, 1, int),
-            parallel_strings    = _pvnum(pvpro_ps, 1, int),
+            cells_in_series     = _cells_v,
+            modules_per_string  = _mps_v,
+            parallel_strings    = _ps_v,
             alpha_isc           = _pvnum(pvpro_alphaisc, 0.0046, float),
             technology          = pvpro_tech      if pvpro_tech      else "mono-c-Si",
-            days_per_run        = _pvnum(pvpro_days, 14, int),
-            iterations_per_year = _pvnum(pvpro_iters, 12, int),
+            days_per_run        = _days_v,
+            iterations_per_year = _iters_v,
         )
 
         job_id = _pvpro_make_job()
@@ -8171,7 +9077,8 @@ def analyze_uploaded_data_callback(
                               total=total, message=message)
 
         def _worker(_df=df_filtered, _mapping=mapped_variables_dict,
-                    _kwargs=pvpro_kwargs, _jid=job_id, _cb=_progress_cb):
+                    _kwargs=pvpro_kwargs, _jid=job_id, _cb=_progress_cb,
+                    _vid=error_log.current_vid()):
             try:
                 rd, figs, rates = compute_pvpro(_df, _mapping,
                                                 progress_callback=_cb, **_kwargs)
@@ -8190,6 +9097,7 @@ def analyze_uploaded_data_callback(
                     message="Done",
                 )
             except Exception as exc:
+                error_log.record("PVPRO fit", exc, vid=_vid)
                 _pvpro_update_job(_jid, phase="error",
                                   error=f"{type(exc).__name__}: {exc}",
                                   message=str(exc))
@@ -8242,25 +9150,30 @@ def analyze_uploaded_data_callback(
 
         # ---- MULTI-METHOD: run them all, render a comparison ----------------
         if len(methods) > 1:
-            results = []            # list of (method, rd, fig)
-            yoy_skipped = False
-            for m in methods:
-                if m == "YOY" and not _yoy_possible(daily_data):
-                    yoy_skipped = True
-                    results.append((m, np.nan, None))
-                    continue
-                # S1-TIMEOUT: each method runs under the step timeout so one
-                # pathological method can't stall the whole comparison.
-                try:
-                    rd_m, fig_m = _run_with_timeout(
-                        _dispatch_stat_method, m, daily_data, stat_params)
-                except FutureTimeout:
-                    rd_m, fig_m = np.nan, None
-                    print(f"[degradation] {m} timed out after {STEP_TIMEOUT_S}s")
-                except Exception as exc:
-                    rd_m, fig_m = np.nan, None
-                    print(f"[degradation] {m} failed: {exc}")
-                results.append((m, rd_m, fig_m))
+            def _run_methods(daily):
+                """Every checked method on one daily series (the whole record
+                or one segment): ([(method, rd, fig)], yoy_skipped)."""
+                results, yoy_skipped = [], False
+                for m in methods:
+                    if m == "YOY" and not _yoy_possible(daily):
+                        yoy_skipped = True
+                        results.append((m, np.nan, None))
+                        continue
+                    # S1-TIMEOUT: each method runs under the step timeout so one
+                    # pathological method can't stall the whole comparison.
+                    try:
+                        rd_m, fig_m = _run_with_timeout(
+                            _dispatch_stat_method, m, daily, stat_params)
+                    except FutureTimeout:
+                        rd_m, fig_m = np.nan, None
+                        print(f"[degradation] {m} timed out after {STEP_TIMEOUT_S}s")
+                    except Exception as exc:
+                        rd_m, fig_m = np.nan, None
+                        print(f"[degradation] {m} failed: {exc}")
+                    results.append((m, rd_m, fig_m))
+                return results, yoy_skipped
+
+            results, yoy_skipped = _run_methods(daily_data)
 
             start_date = df_filtered.index.min()
             end_date   = df_filtered.index.max()
@@ -8294,7 +9207,7 @@ def analyze_uploaded_data_callback(
             trend_summary = f"{trend_summary}\nPer-method rates — {rates_line}."
 
             result_dict = {
-                "rate_pct_per_year": round(float(primary_rate) * 100, 4)
+                "rate_pct_per_year": round(float(primary_rate), 4)
                     if np.isfinite(primary_rate) else None,
                 "method": ", ".join(methods),
                 "duration_years": round(float(duration_years), 2),
@@ -8309,6 +9222,25 @@ def analyze_uploaded_data_callback(
                 "methods_rates": methods_rates,
                 "export": _deg_export(_filter_export, methods, stat_params),
             }
+            # Record cut by the Step-1 level-shift check: the same comparison
+            # for every segment, behind the segment switch.
+            def _multi_segment(d, part, s, v):
+                res, skipped = _run_methods(d)
+                a, b = part.index.min(), part.index.max()
+                lay = _build_multi_method_layout(res, d, a, b, (b - a).days / 365.25)
+                extra = [x for x in [
+                    _yoy_fallback_note("the other selected methods", _daily_span_years(d),
+                                       what="segment")
+                    if skipped else None,
+                    html.Div(v["note"], className="pvc-seg-caution") if v.get("note") else None,
+                ] if x is not None]
+                if extra:
+                    lay = html.Div(extra + [lay])
+                return lay, {m: (float(rd) if rd is not None and np.isfinite(rd) else None)
+                             for (m, rd, _f) in res}
+
+            multi_layout, result_dict = _adv_seg_wrap(
+                multi_layout, result_dict, seg_store, df_filtered, daily_data, _multi_segment)
             return [multi_layout, "", False, "Calculate Degradation",
                     result_dict, {}, True]
 
@@ -8320,7 +9252,9 @@ def analyze_uploaded_data_callback(
         # (statsmodels on too-short/irregular series) — fall back to Linear
         # Regression rather than failing the step. If even LR can't fit,
         # explain clearly instead of rendering a meaningless "nan%/year".
-        def _compute_fast():
+        def _compute_fast(daily_data=daily_data, selected_metric=selected_metric):
+            # (defaults bind the full record and the requested method; the
+            # segment fits below pass their own daily series)
             if selected_metric == "YOY" and not _yoy_possible(daily_data):
                 # rdtools would raise "must provide at least two years"; go
                 # straight to the LR fallback and tell the user why below.
@@ -8378,74 +9312,19 @@ def analyze_uploaded_data_callback(
                 "sparse or low-quality readings)."),
                 "", False, "Calculate Degradation", {}, {}, True]
 
-    # Restyle the figure
-    if fig is not None:
-        _frame_trend_yaxis(fig)
-        if len(fig.data) > 0:
-            fig.data[0].name = "Daily-aggregated Power"
-            if hasattr(fig.data[0], "marker"):
-                fig.data[0].marker.update(size=8, opacity=0.58, color="#9fcaf1")
-        if len(fig.data) > 1:
-            fig.data[1].name = f"{selected_metric} trend"
-            if hasattr(fig.data[1], "line"):
-                fig.data[1].line.update(color="#0878c9", width=3)
-        fig.update_layout(
-            title=None,
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor="rgba(0,0,0,0)",
-            font=dict(family="Archivo, Arial, sans-serif", color=INK_SOFT, size=13),
-            margin=dict(l=64, r=28, t=20, b=86),
-            height=390,
-            legend=dict(
-                orientation="h", x=.5, xanchor="center", y=-.22, yanchor="top",
-                bgcolor="rgba(0,0,0,0)", font=dict(size=12, color=INK_SOFT),
-            ),
-            hovermode="x unified",
-        )
-        fig.update_xaxes(showgrid=True, gridcolor=BORDER, zeroline=False)
-        fig.update_yaxes(showgrid=True, gridcolor=BORDER, zeroline=False)
-
     start_date = df_filtered.index.min()
     end_date   = df_filtered.index.max()
     duration_years = (end_date - start_date).days / 365.25
-
-    # Editorial summary with featured rate display.
     rate_pct = rd / 100
-    # Single unified rate color across methods (major-value blue).
-    rate_color = VALUE_MAJOR
-
-    start_text = start_date.strftime('%Y-%m-%d') if hasattr(start_date, 'strftime') else start_date
-    end_text = end_date.strftime('%Y-%m-%d') if hasattr(end_date, 'strftime') else end_date
-    _fx = _filter_export or {}
-    summary_block = html.Div(className="pvc-advanced-single-summary pvc-adv-compact", children=[
-        html.Div("Annual degradation rate", className="pvc-advanced-result-kicker"),
-        html.Div(className="pvc-advanced-single-rate", children=[
-            html.Span(f"{rate_pct * 100:.2f}", className="pvc-advanced-single-rate-value",
-                      style=_rate_value_style(f"{rate_pct * 100:.2f}",
-                                              min_px=34, pref_vw=3.2, max_px=44)),
-            html.Span("%/yr", className="pvc-advanced-single-rate-unit"),
-        ]),
-        _summary_facts(
-            selected_metric, _effective_years(df_filtered.index),
-            start_date.strftime('%Y-%m-%d') if hasattr(start_date, 'strftime') else start_date,
-            end_date.strftime('%Y-%m-%d') if hasattr(end_date, 'strftime') else end_date,
-            duration_years, _fx.get("filter_steps"), len(df_filtered),
-            _fx.get("n_before") or len(df_filtered),
-            downsized=bool(_fx.get("downsize_factor")), requested=methods[0]),
-        _global_deg_strip(rate_pct * 100, height=175),
-    ])
-
-    degradation_layout = html.Div(className="pvc-advanced-single-result slide-in-up", children=[
-        *([fallback_note] if fallback_note is not None else []),
-        summary_block,
-        html.Div(className="pvc-advanced-result-chart-card", children=[
-            html.Div("Power trend", className="pvc-advanced-result-kicker"),
-            dcc.Graph(
-                figure=fig,
-                config={"displayModeBar": False, "displaylogo": False, "responsive": True},
-            ),
-        ]),
-    ])
+    # Summary card + trend chart (_adv_single_layout, shared with the segment
+    # views). The untouched copy of the figure gives the segment charts their
+    # grey "rest of the record" points.
+    _full_fig = go.Figure(fig) if fig is not None else None
+    _seg_on = bool((seg_store or {}).get("segmented"))
+    degradation_layout = _adv_single_layout(
+        rd, fig, selected_metric, methods[0], df_filtered, _filter_export, fallback_note,
+        seg=seg_store if (_seg_on or (seg_store or {}).get("potential")) else None,
+        view={"key": _SEG_FULL_KEY} if _seg_on else None)
 
     result_dict = {
         "rate_pct_per_year": round(float(rate_pct) * 100, 4),
@@ -8461,6 +9340,20 @@ def analyze_uploaded_data_callback(
         "trend_summary": _summarize_daily_series(daily_data, _metric_label(selected_metric)),
         "export": _deg_export(_filter_export, methods, stat_params),
     }
+
+    # Record cut by the Step-1 level-shift check: fit every segment with the
+    # same method (and the same fallback to LR) and add the segment switch.
+    def _single_segment(d, part, s, v):
+        rd_s, fig_s, used_s = _run_with_timeout(_compute_fast, d, methods[0])
+        if rd_s is None or not np.isfinite(rd_s):
+            return None, {}
+        lay = _adv_single_layout(rd_s, fig_s, used_s, methods[0], part, _filter_export,
+                                 _adv_fallback_note(methods[0], used_s, d),
+                                 seg=seg_store, view=v, full_fig=_full_fig)
+        return lay, {used_s: float(rd_s)}
+
+    degradation_layout, result_dict = _adv_seg_wrap(
+        degradation_layout, result_dict, seg_store, df_filtered, daily_data, _single_segment)
     # Write to degradation-output (under Loading), clear pvpro-progress-output.
     _track(stage="degradation", mode="advanced", method=",".join(methods), status="done",
            rows=len(df_filtered), span_days=_span_days(df_filtered))
@@ -8556,6 +9449,9 @@ def _pvpro_poll_callback(_n, job_store, df_filtered_json, mapped_variables_dict)
             )
         return [lost_ui, False, "Calculate Degradation",
                 no_update, {}, True]
+
+    if job.get("kind") == "sdt":
+        return _sdt_advanced_poll(job_id, job, job_store)
 
     phase = job.get("phase", "")
     elapsed = max(0.0, time.time() - job.get("started_at", time.time()))
@@ -9206,7 +10102,7 @@ def clear_simple_result_for_method_switch(_method):
     Input("simple-stash", "data"),
 )
 def toggle_simple_start_and_result(stash):
-    result_ready = (stash or {}).get("method") in ("YOY", "LR", "PVPRO")
+    result_ready = (stash or {}).get("method") in ("YOY", "LR", "PVPRO", "SDT")
     if result_ready:
         return {"display": "none"}, {"display": "block"}
     return {}, {"display": "none"}
@@ -9267,6 +10163,8 @@ def simple_pvpro_poll(_n, job_store, pfiltered, selected_method):
     job = _pvpro_read_job(job_id)
     if job is None:
         return [no_update] * 7
+    if job.get("kind") == "sdt":
+        return _sdt_simple_poll(job_id, job, job_store, pfiltered, selected_method)
 
     phase = job.get("phase", "")
     elapsed = max(0.0, time.time() - job.get("started_at", time.time()))
@@ -9952,8 +10850,8 @@ _MISSING_HINT = {
     "DC Power": ("select a power column, or voltage + current (derived as V × I).",
                  True),
     "Time": ("select the timestamp column.", True),
-    "Irradiance": ("enables weather normalization; the rate is less reliable "
-                   "without it.", False),
+    "Irradiance": ("enables weather normalization. Without it, Solar Data Tools "
+                   "estimates the rate from power alone.", False),
     "Module temperature": ("enables temperature correction.", False),
     "DC Voltage": ("used only by the PVPRO physics method.", False),
     "DC Current": ("used only by the PVPRO physics method.", False),
@@ -10055,6 +10953,8 @@ def build_variable_mapping_table(mapped_variables_dict, columns,
 
     for i, metric in enumerate(_MAP_METRICS):
         current = mapped_variables_dict.get(metric)
+        if metric == "Irradiance" and not current and mapped_variables_dict.get(SDT_CHOICE_KEY):
+            current = SDT_CHOICE_VALUE
         detected_col = detected_map.get(metric)
 
         # The "LLM-detected {role}" group = the LLM's original pick + any valid
@@ -10066,7 +10966,7 @@ def build_variable_mapping_table(mapped_variables_dict, columns,
                 time_in_index or current == "__index__" or detected_col == "__index__"):
             valid.append("__index__")
         for c in (detected_col, current):
-            if c and c != "__index__" and c not in valid:
+            if c and c not in ("__index__", SDT_CHOICE_VALUE) and c not in valid:
                 valid.append(c)
         for c in alternatives.get(metric, []):
             if c and c not in valid:
@@ -10087,6 +10987,12 @@ def build_variable_mapping_table(mapped_variables_dict, columns,
         if rest:
             data.append({"group": "Other columns",
                          "items": [_item(c) for c in rest]})
+        if metric == "Irradiance":
+            # Fallback when there is no (trustworthy) irradiance sensor.
+            data.append({"group": "No irradiance \u00b7 Solar Data Tools",
+                         "items": [{"value": SDT_CHOICE_VALUE,
+                                    "label": "None (power only)",
+                                    "quality": ""}]})
 
         detected = bool(current)
         _required = metric in _REQUIRED_FOR_DEGRADATION
@@ -10106,7 +11012,7 @@ def build_variable_mapping_table(mapped_variables_dict, columns,
                         "borderRadius": "50%", "background": dot_color,
                         "marginRight": "8px", "flex": "0 0 auto",
                     }, title=dot_title),
-                html.Span(metric, style={
+                html.Span(_role_label(metric), style={
                     "color": INK, "fontFamily": "Archivo, system-ui, sans-serif",
                     "fontSize": "14px",
                 }),
@@ -10148,7 +11054,8 @@ def build_variable_mapping_table(mapped_variables_dict, columns,
                             "zIndex": 3000,
                         },
                     ),
-                    title=current or "",
+                    title=("None (power only): Solar Data Tools estimates the rate from power alone"
+                           if current == SDT_CHOICE_VALUE else (current or "")),
                 ),
                 # Missing-variable note — always in the DOM but shown only while
                 # this row has no column selected. A clientside callback toggles
@@ -10194,7 +11101,9 @@ def build_variable_mapping_table(mapped_variables_dict, columns,
         # with the table, so after Apply the baseline resets and the button
         # hides again until the next change.
         dcc.Store(id="var-map-initial",
-                  data={m: (mapped_variables_dict.get(m) or None)
+                  data={m: (mapped_variables_dict.get(m)
+                            or (SDT_CHOICE_VALUE if m == "Irradiance"
+                                and mapped_variables_dict.get(SDT_CHOICE_KEY) else None))
                         for m in _MAP_METRICS}),
         # Apply confirmation/warning renders here, under the button.
         html.Div(status_children if status_children is not None else "",
@@ -10221,11 +11130,20 @@ def build_variable_mapping_table(mapped_variables_dict, columns,
 # (or wrapping internally, for a very long column name) only when it doesn't
 # fit — not stretched full-width regardless of content.
 # =============================================================================
-def _mapping_success_card(changed_pairs):
+_SDT_SHORT_NOTE = ("Solar Data Tools needs only power and time (more than one year of data). "
+                   "It skips Step 2 filters and might be less accurate than the "
+                   "irradiance-based methods.")
+
+
+def _mapping_success_card(changed_pairs, power_only=False):
+    note = (html.Div(_SDT_SHORT_NOTE, style={"fontSize": "12px", "color": INK_SOFT,
+                                             "marginTop": "8px", "lineHeight": "1.45"})
+            if power_only else None)
     if not changed_pairs:
-        return _success_card("Mapping applied \u2014 no changes")
-    rows = [_success_row(m, col) for m, col in changed_pairs]
-    return _success_card("Mapping applied", rows=rows)
+        return _success_card("Mapping applied \u2014 no changes",
+                             rows=[note] if note is not None else None)
+    rows = [_success_row(_role_label(m), col) for m, col in changed_pairs]
+    return _success_card("Mapping applied", rows=rows + ([note] if note is not None else []))
 
 
 @app.callback(
@@ -10268,6 +11186,9 @@ def apply_variable_mapping_callback(n_clicks, values, ids, df_json, columns_stor
     new_mapping = {}
     for val, id_obj in zip(values, ids):
         metric = id_obj.get("metric")
+        if metric == "Irradiance" and val == SDT_CHOICE_VALUE:
+            new_mapping[SDT_CHOICE_KEY] = True      # power only (Solar Data Tools)
+            continue
         if val and not str(val).startswith("__hdr__"):
             new_mapping[metric] = val
 
@@ -10278,14 +11199,17 @@ def apply_variable_mapping_callback(n_clicks, values, ids, df_json, columns_stor
     if missing:
         status = status_callout(
             "Mapping applied. Still missing for degradation analysis: "
-            + ", ".join(missing) + ".",
+            + ", ".join(_role_label(m) for m in missing) + ".",
             tone="warning", margin_bottom="0",
         )
     else:
         mapped_pairs = [(m, new_mapping[m]) for m in _MAP_METRICS if new_mapping.get(m)]
         changed_pairs = [(m, col) for m, col in mapped_pairs
                          if col != previous_mapping.get(m)]
-        status = _mapping_success_card(changed_pairs)
+        if new_mapping.get(SDT_CHOICE_KEY) and not previous_mapping.get(SDT_CHOICE_KEY):
+            changed_pairs.append(("Irradiance", "none \u2014 power only (Solar Data Tools)"))
+        status = _mapping_success_card(changed_pairs,
+                                       power_only=bool(new_mapping.get(SDT_CHOICE_KEY)))
 
     # Redraw figures from the new mapping — unselected variables are not drawn.
     try:
@@ -10964,6 +11888,7 @@ def toggle_raw_table(n_clicks, df_json, cache_meta, current_style):
     Output("mapping-notes-store",  "data"),
     Output("dataframe-original",   "data",     allow_duplicate=True),
     Output("downsample-note",      "data",     allow_duplicate=True),
+    Output("seg-suggest-store",    "data"),    # Step-1 segment check (data correction)
     Input("analyze-btn",          "n_clicks"),
     *[Input(_eid, "n_clicks") for _eid in _EXAMPLE_IDS],
     State("upload-ref-store",          "data"),
@@ -10975,6 +11900,14 @@ def toggle_raw_table(n_clicks, df_json, cache_meta, current_style):
     prevent_initial_call=True
 )
 def analyze_uploaded_data_callback(analyze_clicks, *args):
+    """Prescreening (_prescreen_impl) plus the segment check's suggestion,
+    which it computes on its success path (seg-suggest-store; {} otherwise)."""
+    seg_out = {}
+    out = _prescreen_impl(analyze_clicks, *args, _seg_out=seg_out)
+    return list(out) + [seg_out.get("seg", {})]
+
+
+def _prescreen_impl(analyze_clicks, *args, _seg_out=None):
     # The first _N_EXAMPLES positional args are the example chips' n_clicks.
     (contents, filename, stored_df_json, data_source, stored_file_name,
      status_token) = args[_N_EXAMPLES:]
@@ -11091,6 +12024,15 @@ def analyze_uploaded_data_callback(analyze_clicks, *args):
             except Exception as _e:
                 print(f"[downsize] auto-downsize skipped: {_e}")
                 _auto_f = None
+
+        if _seg_out is not None:
+            # DATA CORRECTION: long data gaps and level shifts, on the
+            # full-resolution frame (block means blur a step)
+            _status("AI is checking the record for long data gaps and level shifts…")
+            _sg = _segmentation_check(_df_full, mapped_variables_dict) or {}
+            if _sg:
+                _sg["mapping_key"] = _seg_map_key(mapped_variables_dict)
+            _seg_out["seg"] = _sg
 
         _status("Rendering data preview…")
         combined_output, data_columns, alternatives, quality_tags = _build_step1_output(
@@ -11237,7 +12179,7 @@ def apply_downsize(apply_clicks, restore_clicks, custom_factor, selected_factor,
             return _status_err("The data is already at its original size — nothing to restore.")
         df_orig = _df_from_store(original_json)
         status = status_callout(
-            [html.B("✓ Using the full dataset: "),
+            [html.B("Using the full dataset. "),
              f"{len(df_orig):,} rows. The preview below and all later steps "
              "now use the full data."],
             tone="success", margin_bottom="0")
@@ -11293,7 +12235,7 @@ def apply_downsize(apply_clicks, restore_clicks, custom_factor, selected_factor,
             f"{before:,} → {len(df_small):,} rows. Each row is the mean of ~{factor:g} "
             f"consecutive readings (every column averaged; full time span preserved).")
     status = status_callout(
-        [html.B(f"✓ Downsized {factor:g}×: "),
+        [html.B(f"Downsized {factor:g}×. "),
          f"{before:,} → {len(df_small):,} rows. The preview below and all "
          "later steps now use the downsized data."],
         tone="success", margin_bottom="0")
@@ -11715,7 +12657,7 @@ def estimate_pvpro_simple(trigger, df_json, mapping, cells, simple_filtered):
     if not est and not est_w.get("days_per_run"):
         return (nu,) * 6 + (_msg(
             "Couldn't estimate from this data \u2014 PVPRO estimation needs DC "
-            "voltage + current (or DC power) columns that agree with each other."),) + (nu,) * 6
+            "voltage + current (or power) columns that agree with each other."),) + (nu,) * 6
 
     v, st, dt, note = _pvpro_estimate_outputs(est, est_w, extra)
     return (v[0], v[1], st[0], st[1], dt[0], dt[1], note,
@@ -11798,7 +12740,7 @@ def estimate_pvpro_advanced(trigger, df_json, mapping, cells, df_filtered_json):
     if not est and not est_w.get("days_per_run"):
         return (nu,) * 6 + (_msg(
             "Couldn't estimate from this data \u2014 PVPRO estimation needs DC "
-            "voltage + current (or DC power) columns that agree with each other."),) + (nu,) * 6
+            "voltage + current (or power) columns that agree with each other."),) + (nu,) * 6
 
     v, st, dt, note = _pvpro_estimate_outputs(est, est_w, extra)
     return (v[0], v[1], st[0], st[1], dt[0], dt[1], note,
@@ -11853,9 +12795,9 @@ def _pvpro_step(_clicks, *vals):
 # thinking banner the estimators use.
 # =============================================================================
 _CODE_BTN_IDLE = [html.Span("✦", className="pvc-ai-diagnostic-icon", style={"marginRight": "8px"}),
-                  "Generate code with AI"]
+                  "Generate code"]
 _CODE_BTN_IDLE_SIMPLE = [html.Span("✦", className="pvc-ai-diagnostic-icon"),
-                         "Generate code with AI"]
+                         "Generate code"]
 _DOWNLOAD_STYLE = {
     "display": "inline-block", "marginTop": "12px", "color": SLATE,
     "textDecoration": "none", "fontSize": "15px", "fontWeight": "500",
@@ -11896,9 +12838,11 @@ def _code_export_cfg(mode, result, data_file):
         "methods": methods,
         "filter_params": export.get("filter_params") or {},
         "filters": export.get("filters") or [],
+        "extra_filters": export.get("extra_filters"),
         "clearsky": export.get("clearsky") or {},
         "method_params": export.get("method_params") or {},
         "pvpro_kwargs": export.get("pvpro_kwargs") or {},
+        "sdt": export.get("sdt") or {},
         "expected": {k: v for k, v in expected.items() if k and v is not None},
     }
     return cfg, export["input_path"]
@@ -11920,17 +12864,20 @@ def _code_export_worker(job_id, cfg, input_path):
         res = _ce.generate_script(cfg, progress=_progress, use_llm=_llm_client is not None)
         if _llm_client is None:
             res.setdefault("notes", []).append(
-                "The AI client isn't configured here, so this is the assembled script.")
+                "The LLM client isn't configured here, so this is the assembled script.")
         res["input_path"] = input_path
         res["verify_estimate"] = _verify_estimate(cfg)
         _pvpro_update_job(job_id, phase="done", result=res)
     except Exception as e:
+        error_log.record("Background job (code export / verify)", e)
         _pvpro_update_job(job_id, phase="error", error=f"{type(e).__name__}: {e}")
 
 
 def _verify_estimate(cfg):
     """Rough run time of Verify (a fresh Python process + the analysis)."""
     methods = set(cfg.get("methods") or [])
+    if "SDT" in methods:
+        return "2–6 min"
     if "PVPRO" in methods:
         return "1–3 min"
     if methods & {"HW", "ARIMA"} or len(methods) > 2:
@@ -11941,7 +12888,7 @@ def _verify_estimate(cfg):
 def _verify_hint(estimate):
     return html.Div(
         [html.B("Why verify? "),
-         "The script was written by AI, so its numbers are checked rather than trusted: "
+         "The script is generated by PV-Copilot, so its numbers are checked rather than trusted: "
          "Verify runs this exact code on your data in an isolated sandbox and compares its "
          f"rate with the app's. Takes about {estimate or '10–20 s'}."],
         style={"fontSize": "12.5px", "color": INK_SOFT, "marginTop": "8px",
@@ -11949,7 +12896,7 @@ def _verify_hint(estimate):
 
 
 def _code_meta_text(res, verify=None):
-    src = ("Written by AI from PV-Copilot's functions" if res.get("source") == "ai"
+    src = ("Generated by PV-Copilot from its own functions" if res.get("source") == "ai"
            else "Assembled from PV-Copilot's own functions")
     n = len(res.get("code", "").splitlines())
     if verify is None:
@@ -11981,13 +12928,19 @@ def _code_verify_worker(job_id, gen_job_id):
         v["meta"] = _code_meta_text(gen, v)
         _pvpro_update_job(job_id, phase="done", result=v)
     except Exception as e:
+        error_log.record("Background job (code export / verify)", e)
         _pvpro_update_job(job_id, phase="error", error=f"{type(e).__name__}: {e}")
 
 
 def _start_job(target, args, first_msg, name):
     job_id = _pvpro_make_job()
     _pvpro_update_job(job_id, phase="running", message=first_msg)
-    threading.Thread(target=target, args=(job_id, *args), daemon=True,
+    _vid = error_log.current_vid()
+
+    def _run(*a):
+        error_log.bind(_vid)          # errors in the job go to this user's log
+        target(*a)
+    threading.Thread(target=_run, args=(job_id, *args), daemon=True,
                      name=f"{name}-{job_id[:8]}").start()
     return job_id
 
@@ -12401,11 +13354,13 @@ except Exception:
 try:
     from page_supporting_files.analysis_utils import (
         client as _llm_client,
-        LLM_MODEL as _diagnostic_model,
+        llm_create as _llm_create,
+        fast_create as _fast_create,
     )
 except Exception:
     _llm_client = None
-    _diagnostic_model = None
+    _llm_create = None
+    _fast_create = None
 
 try:
     from page_supporting_files.diagnostic_prompts import (
@@ -12526,17 +13481,18 @@ def run_result_ai_diagnostic(_simple_clicks, _advanced_clicks,
             try:
                 system_prompt = (_diagnostic_system_prompt_pvpro if uses_pvpro
                                  else _diagnostic_system_prompt)
-                response = _llm_client.chat.completions.create(
-                    model=_diagnostic_model or "gpt-5.4-mini",
+                response, _ = _llm_create(
+                    where="AI diagnosis",
                     messages=[
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": (
                             "Analysis context:\n" + context_text
-                            + "\n\nGive a concise diagnosis with a headline, key evidence, "
-                              "important caveats, and one recommended next step."
+                            + "\n\nGive the diagnosis now. Follow the system instructions "
+                              "exactly: only the 3-5 bullets, each at most ~16 words; "
+                              "no headline, preamble or closing summary."
                         )},
                     ],
-                    timeout=60,
+                    timeout=120,
                 )
                 text = (response.choices[0].message.content or "").strip()
                 node = dcc.Markdown(text, className="pvc-ai-diagnostic-markdown")
@@ -12643,8 +13599,9 @@ def _is_on_topic(question: str) -> bool:
     if _llm_client is None:
         return True  # no client → don't gate; fall through to the main handler
     try:
-        resp = _llm_client.chat.completions.create(
-            model="gpt-5.4-nano",
+        resp = _fast_create(
+            where="Chat topic gate",
+            max_tokens=10,
             messages=[
                 {"role": "system", "content": _TOPIC_CLASSIFIER_PROMPT},
                 {"role": "user",   "content": question},
@@ -12936,7 +13893,7 @@ def _format_context_for_prompt(ctx: dict) -> str:
             lines.append("")
             lines.append("✗ STEP 4 (Code) — NOT YET RUN")
             lines.append("  If the user asks about the generated code, tell them to click "
-                         "'Generate code with AI' first.")
+                         "'Generate code' first.")
 
     lines.append("")
     lines.append("RULE: If a user asks about a specific value or result that comes from a step "
@@ -12991,10 +13948,7 @@ def fetch_assistant_reply(trigger, history, data_ctx):
             messages = [{"role": "system", "content": full_system_prompt}]
             for m in (history or []):
                 messages.append({"role": m["role"], "content": m["content"]})
-            response = _llm_client.chat.completions.create(
-                model="gpt-5.4-nano",
-                messages=messages,
-            )
+            response = _fast_create(messages, where="Chat assistant", max_tokens=2000)
             reply = response.choices[0].message.content.strip()
         except Exception as e:
             usage_log.note_error(e)
@@ -13459,8 +14413,10 @@ def toggle_completed_step_settings(_filter_clicks, _metric_clicks,
     Input("step-progress", "data"),
     Input("advanced-filter-expanded", "data"),
     Input("advanced-metric-expanded", "data"),
+    Input("mapped-vars-store", "data"),
 )
-def render_advanced_navigation(active_step, progress, filter_expanded, metric_expanded):
+def render_advanced_navigation(active_step, progress, filter_expanded, metric_expanded,
+                               mapped_vars=None):
     progress = progress or {}
     completed = {
         1: bool(progress.get("data")),
@@ -13506,6 +14462,11 @@ def render_advanced_navigation(active_step, progress, filter_expanded, metric_ex
         filter_body_class += " is-complete " + ("is-expanded" if filter_expanded else "is-collapsed")
     if completed[3]:
         metric_body_class += " is-complete " + ("is-expanded" if metric_expanded else "is-collapsed")
+    # Power only (no irradiance): Step 2 shows only the "filters skipped" note
+    # and Next step, Step 3 only the note and the Calculate button.
+    if mapped_vars and not _has_irradiance(None, mapped_vars):
+        filter_body_class += " is-power-only"
+        metric_body_class += " is-power-only"
 
     return (
         classes, disabled, *panel_styles,
@@ -13590,6 +14551,7 @@ _METRIC_LABELS = {
     "ARIMA": "ARIMA",
     "CSD":   "CSD (Classical Seasonal Decomposition)",
     "PVPRO": "PVPRO (physics-based)",
+    "SDT":   "Solar Data Tools loss factor analysis (power only)",
 }
 
 
@@ -14109,7 +15071,8 @@ def simple_start(n_clicks, prev_trigger, method):
         return dash.no_update, dash.no_update, dash.no_update, dash.no_update
     seq = ((prev_trigger or {}).get("seq", 0)) + 1
     method = method or "YOY"
-    label = "Reading data…" if method == "YOY" else "Reading data for PVPRO…"
+    label = ("Reading data for PVPRO…" if method == "PVPRO" else
+             "Reading data; the AI identifies the columns and checks for data gaps and level shifts…")
     return (
         _working_banner(label),
         "",   # clear any prior result immediately
@@ -14225,8 +15188,9 @@ def simple_stage_data(run_trigger, contents, filename, stored_df_json,
 
     if df is None or not mapped:
         return _simple_fail(_no_data_alert(
-            "Couldn't identify the required columns automatically. "
-            "Try Advanced mode to map variables manually."
+            "Couldn't identify the required columns automatically. Try the other AI "
+            "model (Haiku / Opus switch at the top-right of this card) and run again, "
+            "or use Advanced mode to choose the columns manually."
         ))
 
     # The exact frame the Step-4 code export replays from (before any of the
@@ -14263,11 +15227,16 @@ def simple_stage_data(run_trigger, contents, filename, stored_df_json,
     if _lock_reason is not None:
         return _simple_fail(_lock_reason)
 
-    irra_key = mapped.get("Irradiance")
-    if irra_key is None or irra_key not in df.columns:
-        return _simple_fail(_no_data_alert(
-            "Irradiance column not found. Try Advanced mode to map it manually."
-        ))
+    # No usable irradiance column: estimate the rate from power alone with
+    # Solar Data Tools instead of stopping (POWER ONLY section).
+    method = (run_trigger or {}).get("method", "YOY")
+    _auto_sdt = False
+    if not _has_irradiance(df, mapped):
+        irra_key = None
+        if method != SDT_METHOD:
+            _auto_sdt, method = True, SDT_METHOD
+    else:
+        irra_key = mapped.get("Irradiance")
 
     # If PVPRO was chosen, it needs DC Voltage, DC Current, AND Module
     # temperature (compute_pvpro's physics requires temperature to correct
@@ -14275,7 +15244,6 @@ def simple_stage_data(run_trigger, contents, filename, stored_df_json,
     # way normalize()'s temperature correction is for YOY). Check right
     # after identification (Step 1) and fail fast with a clear pointer back
     # to YoY, naming specifically what's missing.
-    method = (run_trigger or {}).get("method", "YOY")
     if method == "PVPRO" and not _simple_has_pvpro_prereqs(mapped):
         def _ok(x):
             return bool(x) and str(x).strip().upper() not in ("", "N/A", "NA", "NONE")
@@ -14288,6 +15256,19 @@ def simple_stage_data(run_trigger, contents, filename, stored_df_json,
             "mode to map the columns manually."
         ))
 
+    # DATA CORRECTION (part of Step 1), on the full-resolution frame (before
+    # downsizing, whose block means blur a step): long data gaps and permanent
+    # level shifts in the normalised power. A record that has one is split there and every
+    # segment gets its own rate (see the DATA CORRECTION section at the end of
+    # this file). PVPRO and Solar Data Tools still fit the whole record, so
+    # for them the finding is passed on as a data note.
+    _seg_info = _segmod.strip_series(_segmentation_check(df, mapped)) if irra_key else None
+    if (_seg_info or {}).get("segmented") and method in ("PVPRO", SDT_METHOD):
+        mapping_notes = list(mapping_notes or []) + [
+            f"Record split at {_seg_steps_text(_seg_info)} \u2014 "
+            f"{'PVPRO' if method == 'PVPRO' else 'Solar Data Tools'} fits the whole record "
+            "across it; run YoY to get a rate for each segment."]
+
     # AUTO-DOWNSIZE: mirror Advanced mode exactly. Simple is meant to be
     # Advanced's pipeline on best-practice defaults, so it should behave
     # identically here too — not just skip a step Advanced always takes.
@@ -14295,6 +15276,9 @@ def simple_stage_data(run_trigger, contents, filename, stored_df_json,
     # simple-pipe-* stores in the same safe size range Advanced already
     # operates in, rather than serializing the full dataset on every hop.
     _n_before_downsize = len(df)
+    # Solar Data Tools needs the full-resolution frame (block averages of
+    # hourly data leave too few readings per day), so park it before downsizing.
+    _sdt_input_path = _session_cache_save(df, "sdt_input") if method == SDT_METHOD else None
     _auto_f = _auto_downsize_factor(_n_before_downsize)
     if _auto_f:
         try:
@@ -14342,12 +15326,15 @@ def simple_stage_data(run_trigger, contents, filename, stored_df_json,
         "n_raw": _n_before_downsize,
         "seq": run_trigger.get("seq", 0),
         "method": method,
+        "auto_sdt": _auto_sdt,
+        "sdt_input_path": _sdt_input_path,
         "load_secs": time.perf_counter() - _t_load,
         "time_bounds": _time_bounds,
         "downsize_note": _downsize_note,
         "downsize_factor": _auto_f,          # replayed by the code export
         "export_input_path": _export_input_path,
         "data_notes": _data_notes,
+        "segmentation": _seg_info,
     }
     progress = {"started": True, "data": True, "filter": False,
                 "calc": False, "code": False}
@@ -14370,6 +15357,35 @@ def simple_stage_data(run_trigger, contents, filename, stored_df_json,
 def simple_stage_filter(pdata):
     if not pdata or "df" not in pdata:
         return dash.no_update, dash.no_update, dash.no_update
+
+    # Power only without irradiance: PV-Copilot's filters all need irradiance,
+    # so they are skipped and Solar Data Tools cleans the power signal itself.
+    if pdata.get("method") == SDT_METHOD and not pdata.get("irra_key"):
+        _n = int(pdata.get("n_raw") or 0)
+        _steps = []
+        if pdata.get("downsize_note"):
+            _steps.append({"label": "Dataset downsized", "kept": _n, "removed": 0, "secs": 0.0,
+                           "detail": pdata["downsize_note"]})
+        _steps.append({"label": "Filters skipped", "kept": _n, "removed": 0, "secs": 0.0,
+                       "detail": "PV-Copilot's filters need irradiance; Solar Data Tools "
+                                 "cleans the power signal itself"})
+        payload = {
+            "df_good": pdata["df"], "cache_path": pdata.get("cache_path"),
+            "raw_df": pdata["df"],
+            "raw_cache_path": pdata.get("sdt_input_path") or pdata.get("cache_path"),
+            "irra_key": None, "source_name": pdata["source_name"],
+            "n_raw": _n, "n_kept": _n, "method": SDT_METHOD,
+            "auto_sdt": bool(pdata.get("auto_sdt")), "mapped": pdata["mapped"],
+            "filter_steps": _steps, "filter_secs": 0.0,
+            "load_secs": pdata.get("load_secs"), "data_notes": pdata.get("data_notes"),
+            "segmentation": pdata.get("segmentation"),
+            "export": {"filter_params": {}, "downsize_factor": None,
+                       "input_path": pdata.get("export_input_path"),
+                       "mapping": dict(pdata.get("mapped") or {}), "methods": [SDT_METHOD]},
+        }
+        progress = {"started": True, "data": True, "filter": True, "calc": False, "code": False}
+        _track(stage="filter", mode="simple", method=SDT_METHOD, rows=_n, rows_kept=_n)
+        return payload, _working_banner("Running Solar Data Tools on the power column…"), progress
 
     # Brief pause so the filtering progress state remains visible.
     time.sleep(1)
@@ -14417,6 +15433,13 @@ def simple_stage_filter(pdata):
             except Exception:
                 pass  # the check itself failed — don't block the run on a diagnostic issue
         _irra_key = pdata["irra_key"]
+
+        # Readings per segment before filtering (for each segment's own
+        # "% of data filtered" on the result card).
+        _sg = pdata.get("segmentation") or {}
+        if _sg.get("segmented"):
+            _export_params["seg_base"] = {
+                x["key"]: int(len(_segmod.slice_segment(_df, x))) for x in _sg["segments"]}
 
         # Simple mode uses the SAME data-driven thresholds as the Advanced
         # "Estimate from data" button, so both modes behave consistently
@@ -14496,15 +15519,19 @@ def simple_stage_filter(pdata):
             # reference rejected most good days (UCY: 6,390 -> 380 points kept,
             # YoY -0.53 -> -4.06 %/yr). The empirical envelope is built from the
             # same averaged data, so it is the right reference here.
-            cs_normal_idx, _ = clear_sky_filter(
-                _df, _irra_key, power_key=(_mapped or {}).get("DC Power"))
+            cs_normal_idx, _, _cs_info = clear_sky_filter(
+                _df, _irra_key, power_key=(_mapped or {}).get("DC Power"),
+                return_info=True)
             _cand = np.asarray(_df.index.isin(cs_normal_idx), dtype=bool)
-            # Guard: clear-sky scoring is threshold-based and can degenerate to
-            # zero clear days on some records. Removing 100% of the data is
-            # never a useful answer, so skip the filter and say so rather than
-            # dead-ending the whole run.
-            if _cand.sum() == 0:
-                _cs_note = "no clear days detected — filter skipped"
+            # Guard: the clear-sky test is threshold-based and can degenerate to
+            # (almost) no clear points on some records, which leaves too little
+            # data for any rate, so skip the filter when fewer than 5% of the
+            # daytime points pass, and say so.
+            _n_day_pts = max(_cs_info.get("n_daytime_points", 0), 1)
+            _n_clear_pts = _cs_info.get("n_clear_points", 0)
+            if _n_clear_pts < 0.05 * _n_day_pts:
+                _cs_note = (f"only {_n_clear_pts:,} of {_n_day_pts:,} daytime points clear — filter skipped"
+                            if _n_clear_pts else "no clear-sky points detected — filter skipped")
             else:
                 _clearsky_ok = _cand
         except Exception as _e:
@@ -14555,6 +15582,7 @@ def simple_stage_filter(pdata):
                        "removed": _n0 - int(_current_mask.sum()),
                        "secs": time.perf_counter() - _t, "detail": _iqr_note})
 
+        _export_params["_xf_in"] = (_df_filtered, _current_mask.copy())
         return _df_filtered.loc[_df_filtered.index[_current_mask]], _steps
 
     mapped = pdata["mapped"]
@@ -14593,6 +15621,22 @@ def simple_stage_filter(pdata):
                    f"Try Advanced mode to loosen the filters. (Kept per step: {trail}.)"]
         return _fail(status_callout(msg, tone="error", margin_bottom="0"))
 
+    # Extra filters (rules + AI) on top of the mandatory ones: outside the step
+    # timeout above, because the LLM call alone can take longer than it.
+    _xf_info = None
+    _xin = _export_params.pop("_xf_in", None)
+    if _xin is not None:
+        _t_xf = time.perf_counter()
+        _xf_info, _xf_masks, _xf_after = _xf_run(
+            _xin[0], _xin[1], mapped,
+            geo_path=pdata.get("export_input_path") if pdata.get("downsize_factor") else None)
+        _xf_secs = time.perf_counter() - _t_xf
+        if _xf_info.get("checked") and not _xf_info.get("skipped"):
+            fsteps = list(fsteps) + _xf_steps(_xf_info, int(np.asarray(_xin[1]).sum()), _xf_secs)
+            df_good = _xin[0].loc[_xin[0].index[np.asarray(_xf_after, bool)]]
+            _export_params["extra_filters"] = _xf_export(_xf_info)
+        _filter_secs += _xf_secs
+
     # Success: Step 2 DONE, Step 3 ACTIVE.  Pass the filtered df forward.
     # Cached the same way Stage 1's df was, so Stage 3's reconstruction can
     # prefer it too — see _df_from_store_prefer_cache.
@@ -14605,12 +15649,19 @@ def simple_stage_filter(pdata):
         "n_raw": pdata["n_raw"],
         "n_kept": int(len(df_good)),
         "method": pdata.get("method", "YOY"),
+        "raw_df": pdata["df"],                       # for Solar Data Tools (power only)
+        "raw_cache_path": pdata.get("sdt_input_path") or pdata.get("cache_path"),
+        "auto_sdt": bool(pdata.get("auto_sdt")),
         "mapped": mapped,
         "filter_steps": fsteps,
         "filter_secs": _filter_secs,
         "load_secs": pdata.get("load_secs"),
         "data_notes": pdata.get("data_notes"),
+        "segmentation": pdata.get("segmentation"),
+        "seg_base": _export_params.get("seg_base"),
+        "extra_filters": _xf_store(_xf_info),
         "export": {"filter_params": _export_params.get("filter_params") or {},
+                   "extra_filters": _export_params.get("extra_filters"),
                    "downsize_factor": pdata.get("downsize_factor"),
                    "input_path": pdata.get("export_input_path"),
                    "mapping": dict(mapped or {}),
@@ -14620,6 +15671,7 @@ def simple_stage_filter(pdata):
     progress = {"started": True, "data": True, "filter": True,
                 "calc": False, "code": False}
     step3_label = ("Estimating PVPRO parameters and fitting the model…" if method == "PVPRO"
+                   else "Running Solar Data Tools (power only)…" if method == SDT_METHOD
                    else _SIMPLE_STEP_LABELS.get(3, "Estimating degradation…"))
     status = _working_banner(step3_label)
     # rows = what entered filtering (after any auto-downsize), not the raw count
@@ -14654,6 +15706,34 @@ def simple_stage_calc(pfiltered, cells, mps, ps, alphaisc, tech, days, iters):
         return (dash.no_update,) * 9
 
     method = pfiltered.get("method", "YOY")
+
+    # -------------------------------------------------------------------
+    # Power-only branch: Solar Data Tools in a background thread; the PVPRO
+    # poll hands the job (kind "sdt") to _sdt_simple_poll.
+    # -------------------------------------------------------------------
+    if method == SDT_METHOD:
+        _nu = dash.no_update
+        none = {"started": True, "data": True, "filter": True, "calc": False, "code": False}
+        mapped = pfiltered.get("mapped") or {}
+        try:
+            df_raw = _df_from_store_prefer_cache(
+                pfiltered.get("raw_df") or pfiltered["df_good"],
+                {"path": pfiltered.get("raw_cache_path") or pfiltered.get("cache_path")})
+            yoy_df = (_df_from_store_prefer_cache(pfiltered["df_good"],
+                                                  {"path": pfiltered.get("cache_path")})
+                      if pfiltered.get("irra_key") else None)
+        except Exception as e:
+            usage_log.note_error(e)
+            return ({}, _no_data_alert(f"Could not load data for Solar Data Tools: {e}"),
+                    "", none, {}, True, "", _nu, _nu)
+        pk = mapped.get("DC Power")
+        if not pk or pk not in df_raw.columns:
+            return ({}, _no_data_alert("Power column not found."), "", none, {}, True, "", _nu, _nu)
+        job_id = _sdt_launch_job(df_raw, pk, auto=bool(pfiltered.get("auto_sdt")),
+                                 yoy_df=yoy_df, irra_key=pfiltered.get("irra_key"))
+        _track(stage="degradation", mode="simple", method=SDT_METHOD, status="started")
+        return ({}, _working_banner("Running Solar Data Tools (power only)…"), "", none,
+                {"job_id": job_id}, False, "", _nu, _nu)
 
     # -------------------------------------------------------------------
     # PVPRO branch: launch the long-running fit in a background thread and
@@ -14734,7 +15814,8 @@ def simple_stage_calc(pfiltered, cells, mps, ps, alphaisc, tech, days, iters):
                               total=total, message=message)
 
         def _worker(_df=df_filtered, _mapping=mapped,
-                    _kwargs=pvpro_kwargs, _jid=job_id, _cb=_progress_cb):
+                    _kwargs=pvpro_kwargs, _jid=job_id, _cb=_progress_cb,
+                    _vid=error_log.current_vid()):
             try:
                 rd, figs, rates = compute_pvpro(_df, _mapping,
                                                 progress_callback=_cb, **_kwargs)
@@ -14744,6 +15825,7 @@ def simple_stage_calc(pfiltered, cells, mps, ps, alphaisc, tech, days, iters):
                                           "rates": rates},
                                   message="Done")
             except Exception as exc:
+                error_log.record("PVPRO fit", exc, vid=_vid)
                 _pvpro_update_job(_jid, phase="error",
                                   error=f"{type(exc).__name__}: {exc}",
                                   message=str(exc))
@@ -14861,6 +15943,7 @@ def simple_stage_calc(pfiltered, cells, mps, ps, alphaisc, tech, days, iters):
         "trend_summary": trend_summary,
         "fig": fig.to_json() if fig is not None else None,
         "data_notes": pfiltered.get("data_notes"),
+        "extra_filters": pfiltered.get("extra_filters"),
         "export": dict(pfiltered.get("export") or {}, method=_used_method,
                        rate=float(rate_pct) * 100),
         "pipeline": {
@@ -14873,6 +15956,14 @@ def simple_stage_calc(pfiltered, cells, mps, ps, alphaisc, tech, days, iters):
             "n_daily": int(len(daily_data)) if daily_data is not None else None,
         },
     }
+
+    # Record cut by the Step-1 level-shift check: a rate for every segment,
+    # shown behind the switch on the result card.
+    try:
+        _seg_views(stash, pfiltered.get("segmentation"), df_good, daily_data,
+                   pfiltered.get("seg_base"))
+    except Exception as e:
+        usage_log.note_error(e)      # the full-record result still stands
 
     # Success: Step 3 DONE.  Reveal the result.
     progress = {"started": True, "data": True, "filter": True,
@@ -14891,20 +15982,21 @@ def simple_stage_calc(pfiltered, cells, mps, ps, alphaisc, tech, days, iters):
 #
 # Context strip shown under the headline rate: it places this one system inside
 # the degradation-rate distribution from our global PV field-degradation study
-# (1,872 field records across 104 countries; median -1.09 %/yr, mean -2.68).
+# (dataset v2610b, paper Fig. 2 "All data" set: duration > 1 yr, rate >= -10 %/yr;
+# 1,705 field records; median -0.96 %/yr, mean -1.34).
 #
 # _GLOBAL_DEG_Y is the empirical distribution itself: a Gaussian-KDE (bandwidth
-# 0.20) of the measured degradation rates, evaluated on a fixed grid and peak-
+# 0.18 %/yr, same as paper Fig. 2) of the measured degradation rates, evaluated on a fixed grid and peak-
 # normalised to 1.  It is precomputed from the dataset so the raw records are
 # not shipped with the app.  To refresh it after a dataset update, re-run the
 # KDE on the new rates over the same grid and paste the array back here; nothing
 # else in this file needs to change.
 # -----------------------------------------------------------------------------
 GLOBAL_DEG_REFERENCE = {
-    "median": -1.09,        # %/yr, median of the field records
-    "mean": -2.68,          # %/yr, mean (heavy-tail pulled)
-    "n_records": 1872,
-    "n_countries": 104,
+    "median": -0.96,        # %/yr, median of the field records
+    "mean": -1.34,          # %/yr, mean (heavy-tail pulled)
+    "n_records": 1705,
+    "n_countries": None,   # not shown; country names not normalised
     "source_url": "https://pvtools.lbl.gov/field-degradation",
 }
 
@@ -14913,25 +16005,25 @@ _GLOBAL_DEG_X = np.linspace(-20.0, 4.0, 145)
 
 # Empirical density (KDE), peak-normalised to 1, aligned to _GLOBAL_DEG_X.
 _GLOBAL_DEG_Y = np.array([
-    0.0047, 0.0050, 0.0054, 0.0059, 0.0063, 0.0068, 0.0073, 0.0077,
-    0.0081, 0.0084, 0.0086, 0.0088, 0.0089, 0.0090, 0.0090, 0.0090,
-    0.0091, 0.0091, 0.0092, 0.0093, 0.0095, 0.0097, 0.0100, 0.0103,
-    0.0107, 0.0111, 0.0115, 0.0120, 0.0126, 0.0132, 0.0139, 0.0146,
-    0.0153, 0.0160, 0.0167, 0.0174, 0.0181, 0.0186, 0.0191, 0.0194,
-    0.0196, 0.0196, 0.0195, 0.0193, 0.0190, 0.0186, 0.0182, 0.0179,
-    0.0176, 0.0174, 0.0174, 0.0176, 0.0179, 0.0184, 0.0191, 0.0199,
-    0.0209, 0.0219, 0.0230, 0.0241, 0.0253, 0.0265, 0.0278, 0.0292,
-    0.0307, 0.0323, 0.0341, 0.0361, 0.0382, 0.0406, 0.0431, 0.0456,
-    0.0483, 0.0509, 0.0534, 0.0558, 0.0581, 0.0602, 0.0621, 0.0638,
-    0.0655, 0.0672, 0.0689, 0.0708, 0.0729, 0.0755, 0.0785, 0.0821,
-    0.0865, 0.0916, 0.0978, 0.1053, 0.1142, 0.1248, 0.1376, 0.1529,
-    0.1712, 0.1929, 0.2186, 0.2489, 0.2840, 0.3246, 0.3707, 0.4224,
-    0.4793, 0.5409, 0.6061, 0.6732, 0.7404, 0.8053, 0.8651, 0.9171,
-    0.9584, 0.9868, 1.0000, 0.9969, 0.9771, 0.9410, 0.8901, 0.8266,
-    0.7534, 0.6736, 0.5908, 0.5082, 0.4285, 0.3543, 0.2871, 0.2281,
-    0.1777, 0.1358, 0.1018, 0.0750, 0.0543, 0.0387, 0.0272, 0.0190,
-    0.0132, 0.0091, 0.0064, 0.0046, 0.0033, 0.0025, 0.0020, 0.0016,
-    0.0014,
+    0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000,
+    0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000,
+    0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000,
+    0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000,
+    0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000,
+    0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000,
+    0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000, 0.0000,
+    0.0000, 0.0002, 0.0014, 0.0051, 0.0087, 0.0074, 0.0040, 0.0029,
+    0.0028, 0.0028, 0.0033, 0.0035, 0.0032, 0.0030, 0.0050, 0.0092,
+    0.0132, 0.0136, 0.0124, 0.0135, 0.0170, 0.0188, 0.0171, 0.0128,
+    0.0099, 0.0120, 0.0153, 0.0182, 0.0205, 0.0221, 0.0262, 0.0273,
+    0.0241, 0.0256, 0.0328, 0.0427, 0.0458, 0.0397, 0.0370, 0.0434,
+    0.0551, 0.0655, 0.0735, 0.0781, 0.0765, 0.0784, 0.0873, 0.1050,
+    0.1461, 0.2013, 0.2406, 0.2621, 0.2883, 0.3304, 0.4154, 0.5310,
+    0.6431, 0.7632, 0.8868, 0.9763, 1.0000, 0.9375, 0.8195, 0.6802,
+    0.4841, 0.2632, 0.1289, 0.0666, 0.0295, 0.0109, 0.0051, 0.0035,
+    0.0021, 0.0012, 0.0023, 0.0043, 0.0052, 0.0045, 0.0024, 0.0009,
+    0.0012, 0.0023, 0.0021, 0.0008, 0.0001, 0.0000, 0.0000, 0.0000,
+    0.0000,
 ])
 
 
@@ -15073,7 +16165,7 @@ def _global_deg_strip(rate_val, height=165):
             html.Div([
                 "From ",
                 html.A(
-                    "Global PV field-degradation study",
+                    "Global PV field degradation study",
                     href=ref["source_url"], target="_blank",
                     rel="noopener noreferrer", className="pvc-dist-link",
                 ),
@@ -15106,9 +16198,14 @@ def _simple_pipeline_details(stash):
 
     mapped = pipe.get("mapped") or {}
     if mapped:
-        pairs = [f"{k} → {v}" for k, v in mapped.items() if v and k != "Time"]
+        pairs = [f"{k} → {v}" for k, v in mapped.items()
+                 if v and k != "Time" and not str(k).startswith("_")]
         rows.append(("Variable mapping", "; ".join(pairs) or "—",
                      _secs(pipe.get("load_secs"))))
+
+    _sg = (stash or {}).get("segmentation")
+    if _sg:
+        rows.append(("Segment check", _seg_detail_text(_sg), _secs(_sg.get("secs"))))
 
     n_raw = stash.get("n_raw") or 0
     for s in pipe.get("filter_steps") or []:
@@ -15178,14 +16275,15 @@ def _fact_row(label, value, tip=None):
 
 
 def _summary_facts(method, eff, start, end, duration_years, steps, n_kept, base,
-                   downsized=False, requested=None, advanced_link=False):
+                   downsized=False, requested=None, advanced_link=False, xf=None):
     """Metric / Duration / Filter bullets of a result card; details (span,
     gap cutoff, per-filter removals and shares) show on hover.
     `steps` = [{"label", "removed"}], `base` = readings before filtering."""
     method = str(method or "").upper()
-    names = {"YOY": "Year-on-year (rdtools)", "LR": "Linear regression (rdtools)",
-             "CSD": "Classical decomposition (rdtools)", "HW": "Holt-Winters (statsmodels)",
-             "ARIMA": "ARIMA (statsmodels)", "PVPRO": "PVPRO (single-diode model)"}
+    names = {"YOY": "Year-on-year", "LR": "Linear regression",
+             "CSD": "Classical decomposition", "HW": "Holt-Winters",
+             "ARIMA": "ARIMA", "PVPRO": "PVPRO (single-diode model)",
+             "SDT": "Solar Data Tools (power only)"}
     metric = names.get(method, method or "—")
     metric_tip = None
     req = str(requested or "").upper()
@@ -15219,10 +16317,14 @@ def _summary_facts(method, eff, start, end, duration_years, steps, n_kept, base,
     filt = f"{removed_pct:.1f}% of data filtered" if removed_pct is not None else "n/a"
     filt_tip = [html.Div([html.B("Kept "), f"{n_kept:,} of {base:,} readings"
                           + (f" ({100 - removed_pct:.1f}%)" if removed_pct is not None else "")])]
+    _xf_head = False
     for st in steps or []:
         if not isinstance(st, dict) or st.get("label") in ("Dataset downsized",
                                                             "Auto filter settings"):
             continue
+        if st.get("group") == "extra" and not _xf_head:
+            _xf_head = True
+            filt_tip.append(html.Div("Extra filters (rules + AI)", className="pvc-fact-tip-group"))
         rem = st.get("removed") or 0
         share = f"{rem / base * 100:.1f}%" if base else ""
         filt_tip.append(html.Div([html.Span(st.get("label", ""), className="pvc-fact-tip-key"),
@@ -15237,11 +16339,15 @@ def _summary_facts(method, eff, start, end, duration_years, steps, n_kept, base,
                                  className="pvc-fact-tip-link",
                                  **{"data-pvc-click": "simple-result-advanced"}))
 
-    return html.Ul([
+    rows = [
         _fact_row("Metric", metric, metric_tip),
         _fact_row("Duration", duration, dur_tip),
         _fact_row("Filter", filt, filt_tip),
-    ], className="pvc-facts")
+    ]
+    _xr = _xf_fact(xf, advanced_link=advanced_link)
+    if _xr is not None:
+        rows.append(_xr)
+    return html.Ul(rows, className="pvc-facts")
 
 
 def _simple_summary_facts(stash):
@@ -15257,25 +16363,40 @@ def _simple_summary_facts(stash):
     return _summary_facts(method, stash.get("effective_years"), stash.get("start"),
                           stash.get("end"), stash.get("duration_years"), steps,
                           stash.get("n_kept"), base, downsized=downsized,
-                          requested="YOY" if method == "LR" else None, advanced_link=True)
+                          requested="YOY" if method == "LR" else None, advanced_link=True,
+                          xf=stash.get("extra_filters"))
 
 
-def _simple_result_layout(stash):
+def _simple_result_cards(stash, view=None):
+    """Summary card + trend chart of the Simple (YoY / LR) result for ONE view:
+    the full record (view None or the "all" entry) or one segment of a record
+    cut by the Step-1 level-shift check. Returns a list of children."""
     import plotly.io as pio
-    fig = pio.from_json(stash["fig"]) if stash.get("fig") else None
-    rate_pct = stash["rate_pct"]
-    duration_years = stash["duration_years"]
-    n_kept = stash.get("n_kept", 0)
-    pct_kept = stash.get("pct_kept", 0.0)
+    seg = (stash.get("segmentation") if stash.get("views")
+           or (stash.get("segmentation") or {}).get("potential") else None)
+    seg_view = bool(view) and view.get("key") != _SEG_FULL_KEY
+    if seg_view and view.get("rate_pct") is None:
+        head = "not analysed. " if view.get("skipped") else "no rate. "
+        return [status_callout(
+            [html.Strong(f"{view['label']} ({view['seg_start']} \u2192 {view['seg_end']}): {head}"),
+             view.get("note") or "No rate could be fitted to this segment."],
+            tone="warning", margin_bottom="0")]
+    src = view if seg_view else stash
+    fig = pio.from_json(src["fig"]) if src.get("fig") else None
+    rate_pct = src.get("rate_pct")
+    method = str(src.get("method") or "YOY").upper()
 
     if fig is not None:
-        _frame_trend_yaxis(fig)
         if len(fig.data) > 0:
             fig.data[0].name = "Daily-aggregated Power"
             fig.data[0].marker.update(size=8, opacity=0.62, color="#9fcaf1")
         if len(fig.data) > 1:
-            fig.data[1].name = "Trend (30-day rolling)"
+            fig.data[1].name = "Linear trend" if method == "LR" else "Trend (30-day rolling)"
             fig.data[1].line.update(color="#0878c9", width=3)
+        if seg:
+            _seg_decorate_fig(fig, seg, view,
+                              pio.from_json(stash["fig"]) if seg_view and stash.get("fig") else None)
+        _frame_trend_yaxis(fig)
         fig.update_layout(
             title=None,
             height=368,
@@ -15299,16 +16420,30 @@ def _simple_result_layout(stash):
             zeroline=False, linecolor="rgba(105,135,180,0.16)",
         )
 
+    if seg_view:
+        downsized = any(isinstance(st, dict) and st.get("label") == "Dataset downsized"
+                        for st in ((stash.get("pipeline") or {}).get("filter_steps") or []))
+        facts = _summary_facts(
+            method if rate_pct is not None else "", view.get("effective_years"),
+            view.get("start"), view.get("end"), view.get("duration_years"), None,
+            view.get("n_kept"), view.get("n_base") or 0, downsized=downsized,
+            requested="YOY" if (method == "LR" and rate_pct is not None) else None,
+            advanced_link=True, xf=stash.get("extra_filters"))
+    else:
+        facts = _simple_summary_facts(stash)
+    rate_txt = f"{rate_pct * 100:.2f}" if rate_pct is not None else "n/a"
+
     summary_card = html.Div(className="pvc-yoy-summary-card pvc-yoy-summary-compact", children=[
         html.Div("Performance loss rate", className="pvc-yoy-kicker"),
         html.Div(className="pvc-yoy-rate", children=[
-            html.Span(f"{rate_pct * 100:.2f}", className="pvc-yoy-rate-value",
-                      style=_rate_value_style(f"{rate_pct * 100:.2f}",
-                                              min_px=34, pref_vw=3.2, max_px=44)),
+            html.Span(rate_txt, className="pvc-yoy-rate-value",
+                      style=_rate_value_style(rate_txt, min_px=34, pref_vw=3.2, max_px=44)),
             html.Span("%/yr", className="pvc-yoy-rate-unit"),
         ]),
-        _simple_summary_facts(stash),
-        _global_deg_strip(rate_pct * 100, height=175),
+        *([html.Div(view["note"], className="pvc-seg-caution")]
+          if seg_view and view.get("note") else []),
+        facts,
+        *([_global_deg_strip(rate_pct * 100, height=175)] if rate_pct is not None else []),
     ])
 
     chart_card = html.Div(className="pvc-yoy-chart-card", children=[
@@ -15326,34 +16461,1905 @@ def _simple_result_layout(stash):
         ) if fig is not None else html.Div("Trend chart unavailable.", className="pvc-yoy-chart-empty"),
     ])
 
+    fallback_note = None
+    if rate_pct is not None and method != "YOY":
+        fallback_note = _yoy_fallback_note(
+            {"LR": "Linear regression"}.get(method, method), src.get("daily_span_years"),
+            what="segment" if seg_view else "record")
+    return ([fallback_note] if fallback_note is not None else []) + [
+        html.Div([summary_card, chart_card], className="pvc-simple-yoy-result slide-in-up"),
+    ]
+
+
+def _simple_result_layout(stash):
+    """The Simple (YoY / LR) result: data notes, the result cards, run details.
+    A record cut by the level-shift check gets the segment switch above the
+    cards, opened on stash["default_view"]; switch_simple_segment swaps the
+    cards inside #simple-seg-view."""
     details = _simple_pipeline_details(stash)
     notes_panel = _data_notes_panel(stash.get("data_notes"))
-    fallback_note = None
-    if str(stash.get("method", "YOY")).upper() != "YOY":
-        fallback_note = _yoy_fallback_note(
-            {"LR": "Linear regression"}.get(str(stash.get("method")).upper(), stash.get("method")),
-            stash.get("daily_span_years"))
+    views = stash.get("views") or []
+    if len(views) > 1:
+        active = stash.get("default_view") or _SEG_FULL_KEY
+        body = [
+            _seg_switch("simple", views, active, stash.get("segmentation")),
+            html.Div(_simple_result_cards(stash, _seg_view(stash, active)),
+                     id="simple-seg-view"),
+        ]
+    else:
+        pots = _seg_potential(stash.get("segmentation"))
+        body = ([status_callout([html.Strong("Possible level shift. "), _seg_pot_sentence(pots, simple=True)],
+                                tone="info", margin_bottom="12px")] if pots else []) + _simple_result_cards(stash)
     return html.Div(
-        (
-            [notes_panel] if notes_panel is not None else []
-        ) + (
-            [fallback_note] if fallback_note is not None else []
-        ) + [
-            html.Div([summary_card, chart_card],
-                     className="pvc-simple-yoy-result slide-in-up"),
-        ] + ([details] if details is not None else []),
+        ([notes_panel] if notes_panel is not None else [])
+        + body
+        + ([details] if details is not None else []),
     )
+
+
+# =============================================================================
+# POWER ONLY — Solar Data Tools loss factor analysis (no irradiance needed)
+#
+# PV-Copilot's own pipeline normalizes power by irradiance, so a file without
+# an irradiance column used to stop at Step 1. Such a file now runs Solar Data
+# Tools (page_supporting_files/sdt_utils.py) on the power column alone, and a
+# user with irradiance can pick it too, to compare with the YoY rate.
+# The job runs in a background thread through the PVPRO job store (job
+# "kind" = "sdt"); the existing PVPRO poll callbacks hand such jobs to the
+# renderers below.
+# =============================================================================
+from page_supporting_files import sdt_utils as _sdt
+
+SDT_METHOD = "SDT"
+SDT_LABEL = "Solar Data Tools (power only)"
+# Step-1 mapping: the Irradiance dropdown has a "None — power only" entry. It
+# is stored as mapping[SDT_CHOICE_KEY] = True with no "Irradiance" key, so
+# every irradiance-based path sees "no irradiance" and Solar Data Tools runs.
+SDT_CHOICE_KEY = "_power_only"
+SDT_CHOICE_VALUE = "__sdt__"
+
+
+def _has_irradiance(df, mapped):
+    """True when an irradiance column is mapped and holds numbers."""
+    if (mapped or {}).get(SDT_CHOICE_KEY):
+        return False                       # user chose "None — power only" in Step 1
+    key = (mapped or {}).get("Irradiance")
+    if not key or key == SDT_CHOICE_VALUE or str(key).strip().upper() in ("N/A", "NA", "NONE"):
+        return False
+    if df is None:
+        return True
+    if key not in df.columns:
+        return False
+    try:
+        return bool(pd.to_numeric(df[key], errors="coerce").notna().any())
+    except Exception:
+        return False
+
+
+def _sdt_accuracy_note(auto):
+    """The warning shown with every power-only result: the advisory panel's
+    look, with the Solar Data Tools logo in its own column on the right so
+    the text wraps before it instead of running under it."""
+    head = ("No irradiance column was found, so the rate was estimated from power alone. "
+            if auto else "This rate was estimated from power alone. ")
+    note = _advisory_panel(
+        "Power-only estimate (Solar Data Tools)",
+        [head + "Without irradiance, weather changes between years can enter the rate, so it "
+         "might be less accurate than the irradiance-based pipeline."],
+        margin_bottom="0")
+    pal = _STATUS_CALLOUT_TONES["warning"]
+    text_col = html.Div(note.children, style={"flex": "1 1 auto", "minWidth": "0"})
+    logo_col = html.Div(_pkg_logo("sdt", height=30),
+                        style={"flex": "0 0 auto", "display": "flex", "alignItems": "center",
+                               "paddingLeft": "20px"})
+    return html.Div([text_col, logo_col], style={
+        "display": "flex", "alignItems": "center", "gap": "8px",
+        "padding": "12px 18px 12px 16px", "marginBottom": "12px",
+        "background": pal["background"], "border": f"1px solid {pal['border']}",
+        "borderRadius": "16px",
+    })
+
+
+def _sdt_progress_ui(job, elapsed_s):
+    """Live Solar Data Tools progress: current step and percent."""
+    phase = job.get("phase", "starting")
+    pct = int(job.get("current") or 0)
+    label = job.get("message") or "Starting Solar Data Tools"
+    if phase == "starting":
+        label, pct = "Starting Solar Data Tools", 1
+    pct = max(1, min(99, pct))
+    s = max(0, int(round(elapsed_s)))
+    el = f"{s}s" if s < 60 else f"{s // 60}m {s % 60:02d}s"
+    return html.Div([
+        html.Div([
+            html.Span(label, style={"color": INK, "fontWeight": "600"}),
+            html.Span(f"{pct}% \u00b7 {el}", style={"marginLeft": "auto", "color": INK_SOFT,
+                                                    "fontVariantNumeric": "tabular-nums"}),
+        ], style={"display": "flex", "alignItems": "center", "gap": "12px",
+                  "fontSize": "13.5px", "fontFamily": "Archivo, system-ui, sans-serif"}),
+        html.Div(html.Div(style={"height": "100%", "width": f"{pct}%", "background": ACCENT,
+                                 "borderRadius": "999px", "transition": "width 0.4s ease"}),
+                 style={"height": "6px", "width": "100%", "background": "#dbeafe",
+                        "borderRadius": "999px", "overflow": "hidden", "marginTop": "9px"}),
+    ], style={"padding": "12px 16px", "background": "#eff6ff", "border": "1px solid #bfdbfe",
+              "borderRadius": "16px", "marginBottom": "8px"})
+
+
+def _sdt_launch_job(df_raw, power_key, auto=False, yoy_df=None, irra_key=None):
+    """Start Solar Data Tools in a background thread. `yoy_df` (the filtered
+    frame) and `irra_key` add an irradiance-based YoY rate for comparison."""
+    job_id = _pvpro_make_job()
+    _pvpro_update_job(job_id, kind="sdt", auto_sdt=bool(auto), power_key=power_key,
+                      phase="prepare", current=1, message="Starting Solar Data Tools")
+    _vid = error_log.current_vid()
+
+    def _worker(_df=df_raw, _pk=power_key, _jid=job_id, _ydf=yoy_df, _ik=irra_key):
+        error_log.bind(_vid)
+        ok, why = _sdt.sdt_available()
+        if not ok:
+            _pvpro_update_job(_jid, phase="error", error=(
+                "Solar Data Tools is not installed on this server (" + why + "). Install it with "
+                "`pip install cvxpy clarabel osqp scs qdldl seaborn` and "
+                "`pip install --no-deps solar-data-tools==2.1.5 sig-decomp==0.3.2 qss==0.2.5 "
+                "spcqe==0.3.0`, then restart the app."))
+            return
+        try:
+            def _stage(label, pct):
+                _pvpro_update_job(_jid, phase="prepare", message=label, current=pct)
+            dh, summary = _sdt.sdt_pipeline(_df, _pk, progress=_stage)
+            _pvpro_update_job(_jid, phase="fitting", current=88,
+                              message="Fitting the loss-factor model")
+            res = _sdt.sdt_loss_factor(dh)
+            del dh
+            res["summary"] = summary
+            ok, ver = _sdt.sdt_available()
+            res["sdt_version"] = ver if ok else ""
+            res["yoy"] = None
+            if _ydf is not None and _ik:
+                _pvpro_update_job(_jid, phase="yoy", current=95,
+                                  message="Computing the irradiance-based rate for comparison")
+                try:
+                    daily = aggregate_daily(_ydf, _ik)
+                    rd, used = np.nan, "YOY"
+                    if _yoy_possible(daily):
+                        rd = compute_yoy(daily, rolling_window=30, iqr_multiplier=1.5)[0]
+                    if rd is None or not np.isfinite(rd):
+                        rd, used = compute_lr(daily)[0], "LR"
+                    if rd is not None and np.isfinite(rd):
+                        res["yoy"] = {"rate": float(rd), "method": used}
+                except Exception as e:
+                    res["yoy_error"] = f"{type(e).__name__}: {e}"
+            _pvpro_update_job(_jid, phase="done", result=res, message="Done")
+        except Exception as exc:
+            error_log.record("Solar Data Tools", exc, vid=_vid)
+            _pvpro_update_job(_jid, phase="error", error=f"{type(exc).__name__}: {exc}",
+                              message=str(exc))
+
+    threading.Thread(target=_worker, daemon=True, name=f"sdt-{job_id[:8]}").start()
+    return job_id
+
+
+def _sdt_summary_text(res):
+    """Short text for the AI assistant and the result store."""
+    s = res.get("summary") or {}
+    t = (f"Solar Data Tools loss factor analysis on daily energy (power column only): "
+         f"{res['rate']:+.2f} %/yr (single fit at Solar Data Tools' default settings); "
+         f"{res.get('n_used_days', 0)} of {s.get('n_days', '?')} days used; "
+         f"data quality score {s.get('quality_score')}, clearness score {s.get('clearness_score')}; "
+         f"clipping {'yes' if s.get('clipping') else 'no'}, capacity changes "
+         f"{'yes' if s.get('capacity_changes') else 'no'}.")
+    if res.get("yoy"):
+        t += (f" Irradiance-based {res['yoy']['method']} on the filtered data: "
+              f"{res['yoy']['rate']:+.2f} %/yr.")
+    return t
+
+
+def _sdt_result_layout(res, auto=False, notes=None, details=None):
+    """Result card for a Solar Data Tools run (Simple and Advanced)."""
+    rate = float(res["rate"])
+    s = res.get("summary") or {}
+    fig = _sdt.sdt_figures(res, height=400)
+    fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                      font=dict(family="Archivo, Arial, sans-serif", color=INK_SOFT, size=13))
+    fig.update_xaxes(showgrid=True, gridcolor="rgba(105,135,180,0.18)", zeroline=False,
+                     linecolor="rgba(105,135,180,0.16)")
+    fig.update_yaxes(showgrid=True, gridcolor="rgba(105,135,180,0.18)", zeroline=False,
+                     linecolor="rgba(105,135,180,0.16)")
+
+    days_tip = [html.Div([html.B("Span "), f"{s.get('start', '?')} → {s.get('end', '?')}"]),
+                html.Div([html.B("Days used "), f"{res.get('n_used_days', 0):,} of {s.get('n_days', 0):,}"]),
+                html.Div([html.B("Clear days "), f"{s.get('n_clear_days', 0):,}"])]
+    flags = [lab for k, lab in (("clipping", "clipping"), ("time_shifts", "time shifts"),
+                                ("capacity_changes", "capacity changes")) if s.get(k)]
+    def _r1(v):
+        try:
+            return f"{float(v):.1f}"
+        except (TypeError, ValueError):
+            return "?"
+    quality_tip = [html.Div([html.B("Data quality score "), _r1(s.get("quality_score"))]),
+                   html.Div([html.B("Clearness score "), _r1(s.get("clearness_score"))]),
+                   html.Div([html.B("Detected "), ", ".join(flags) or "no clipping, time shifts "
+                             "or capacity changes"]),
+                   html.Div("Few clear days (low clearness) make the power-only rate less reliable.",
+                            className="pvc-fact-tip-note")]
+    method_tip = [
+        html.Div(_pkg_logo("sdt", height=22), style={"marginBottom": "6px"}),
+        html.Div(["Method: ", html.A("Solar Data Tools",
+                                     href="https://github.com/slacgismo/solar-data-tools",
+                                     target="_blank"),
+                  f" {res.get('sdt_version', '')} loss factor analysis (one fit at the default "
+                  "settings). Daily energy is split into seasonal, degradation, soiling, "
+                  "capacity-change and weather terms; the rate is the median year-on-year change "
+                  "of the degradation term. Excluded days are those Solar Data Tools flags as "
+                  "unusable (often winter days with snow or very low output)."]),
+    ]
+    facts = [
+        _fact_row("Metric", "Solar Data Tools loss factor", method_tip),
+        _fact_row("Duration", f"{s.get('years', 0):.1f} yr", days_tip),
+        _fact_row("Data", f"Quality {_r1(s.get('quality_score'))}, "
+                          f"clearness {_r1(s.get('clearness_score'))}", quality_tip),
+    ]
+    if res.get("yoy"):
+        y = res["yoy"]
+        facts.append(_fact_row(
+            f"With irradiance ({'YoY' if y['method'] == 'YOY' else 'LR'})",
+            f"{y['rate']:+.2f} %/yr (difference {rate - y['rate']:+.2f})",
+            [html.Div("PV-Copilot's irradiance-based pipeline on the same file: filters of "
+                      "Step 2, then year-on-year (linear regression if the filtered record "
+                      "is shorter than two years)."),
+             html.Div("Prefer this rate when the irradiance sensor is trustworthy.",
+                      className="pvc-fact-tip-note")]))
+
+    # One more fact row than the YoY card, so let the card grow instead of the
+    # fixed 440 px height clipping the global-context caption into the text below.
+    summary_card = html.Div(className="pvc-yoy-summary-card pvc-yoy-summary-compact", style={
+        "height": "auto", "minHeight": "440px", "maxHeight": "none", "overflow": "visible"}, children=[
+        html.Div("Performance loss rate", className="pvc-yoy-kicker"),
+        html.Div(className="pvc-yoy-rate", children=[
+            html.Span(f"{rate:.2f}", className="pvc-yoy-rate-value",
+                      style=_rate_value_style(f"{rate:.2f}", min_px=34, pref_vw=3.2, max_px=44)),
+            html.Span("%/yr", className="pvc-yoy-rate-unit"),
+        ]),
+        html.Ul(facts, className="pvc-facts"),
+        _global_deg_strip(rate, height=175),
+    ])
+    gcfg = {"displaylogo": False, "responsive": True,
+            "modeBarButtonsToRemove": ["select2d", "lasso2d"]}
+    chart_card = html.Div(className="pvc-yoy-chart-card", style={
+        "height": "auto", "maxHeight": "none", "minHeight": "440px"}, children=[
+        html.H3("Daily energy (power only)", className="pvc-yoy-chart-title"),
+        dcc.Graph(figure=fig, config=gcfg, className="pvc-yoy-graph",
+                  style={"width": "100%", "height": "400px", "maxHeight": "400px"}),
+    ])
+    return html.Div(
+        ([notes] if notes is not None else [])
+        + [_sdt_accuracy_note(auto),
+           # both cards stretch to the taller one
+           html.Div([summary_card, chart_card], className="pvc-simple-yoy-result slide-in-up",
+                    style={"alignItems": "stretch"})]
+        + ([details] if details is not None else []))
+
+
+def _sdt_export(base, res, power_key):
+    out = dict(base or {})
+    # SDT ran on the full-resolution frame, so the script does not downsize.
+    out.update(method=SDT_METHOD, methods=[SDT_METHOD], rate=float(res["rate"]),
+               downsize_factor=None,
+               sdt={"seed": int(res.get("seed", 0)), "power_key": power_key,
+                    "version": res.get("sdt_version", "")})
+    return out
+
+
+def _sdt_simple_poll(job_id, job, job_store, pfiltered, selected_method):
+    """simple_pvpro_poll's branch for kind == 'sdt' (same 7 outputs)."""
+    nu = dash.no_update
+    phase = job.get("phase", "")
+    elapsed = max(0.0, time.time() - job.get("started_at", time.time()))
+    if selected_method != SDT_METHOD and not job.get("auto_sdt"):
+        if phase in ("done", "error", "rendered"):
+            if phase != "rendered":
+                _pvpro_update_job(job_id, phase="rendered")
+            return ["", nu, nu, {}, True, nu, nu]
+        return ["", nu, nu, job_store, False, nu, nu]
+    if phase not in ("done", "error", "rendered"):
+        return ["", nu, nu, job_store, False, nu, nu]     # progress: simple_sdt_progress
+    if phase == "error":
+        none = {"started": True, "data": True, "filter": True, "calc": False, "code": False}
+        _track(stage="degradation", mode="simple", method=SDT_METHOD, status="failed")
+        return ["", _no_data_alert(f"Solar Data Tools failed: {job.get('error', 'unknown error')}"),
+                "", {}, True, none, {}]
+    lock = _pvpro_get_render_lock(job_id)
+    if not lock.acquire(blocking=False):
+        return [nu] * 7
+    try:
+        res = (job.get("result") or {})
+        if not res or res.get("rate") is None or not np.isfinite(res["rate"]):
+            none = {"started": True, "data": True, "filter": True, "calc": False, "code": False}
+            return ["", _no_data_alert("Solar Data Tools did not return a degradation rate for this data."),
+                    "", {}, True, none, {}]
+        pf = pfiltered or {}
+        s = res.get("summary") or {}
+        calc_secs = (job.get("finished_at") or time.time()) - job.get("started_at", time.time())
+        pipeline = {"mapped": pf.get("mapped") or {}, "load_secs": pf.get("load_secs"),
+                    "filter_steps": pf.get("filter_steps") or [], "filter_secs": pf.get("filter_secs"),
+                    "calc_secs": calc_secs, "calc_label": "Solar Data Tools (power only)",
+                    "n_daily": res.get("n_used_days")}
+        stash = {
+            "rate_pct": float(res["rate"]) / 100, "method": SDT_METHOD,
+            "duration_years": float(s.get("years") or 0), "start": s.get("start"), "end": s.get("end"),
+            "source_name": pf.get("source_name", "Your data"),
+            "n_raw": pf.get("n_raw", 0), "n_kept": pf.get("n_raw", 0), "n_removed": 0, "pct_kept": 100.0,
+            "trend_summary": _sdt_summary_text(res), "fig": None,
+            "data_notes": pf.get("data_notes"), "pipeline": pipeline,
+            "sdt": {k: v for k, v in res.items()
+                    if k not in ("dates", "energy_kwh", "used", "model_no_weather_kwh",
+                                 "degradation", "soiling")},
+            "export": _sdt_export(pf.get("export"), res, job.get("power_key")),
+        }
+        layout = _sdt_result_layout(
+            res, auto=bool(job.get("auto_sdt")),
+            notes=_data_notes_panel(pf.get("data_notes")),
+            details=_simple_pipeline_details({"pipeline": pipeline, "n_raw": pf.get("n_raw", 0)}))
+        progress = {"started": True, "data": True, "filter": True, "calc": True, "code": False}
+        _track(stage="degradation", mode="simple", method=SDT_METHOD, status="done",
+               span_days=int(float(s.get("years") or 0) * 365.25), run_s=calc_secs)
+        return ["", layout, "", {}, True, progress, stash]
+    finally:
+        lock.release()
+
+
+def _sdt_advanced_poll(job_id, job, job_store):
+    """_pvpro_poll_callback's branch for kind == 'sdt' (same 6 outputs)."""
+    nu = dash.no_update
+    phase = job.get("phase", "")
+    elapsed = max(0.0, time.time() - job.get("started_at", time.time()))
+    if phase not in ("done", "error", "rendered"):
+        return [_sdt_progress_ui(job, elapsed), True, "Running Solar Data Tools…", nu, job_store, False]
+    if phase == "error":
+        _track(stage="degradation", mode="advanced", method=SDT_METHOD, status="failed")
+        return [_no_data_alert(f"Solar Data Tools failed: {job.get('error', 'unknown error')}"),
+                False, "Calculate Degradation", nu, {}, True]
+    lock = _pvpro_get_render_lock(job_id)
+    if not lock.acquire(blocking=False):
+        return [nu] * 6
+    try:
+        res = job.get("result") or {}
+        if not res or res.get("rate") is None or not np.isfinite(res["rate"]):
+            return [_no_data_alert("Solar Data Tools did not return a degradation rate for this data."),
+                    False, "Calculate Degradation", nu, {}, True]
+        s = res.get("summary") or {}
+        result_dict = {
+            "rate_pct_per_year": round(float(res["rate"]), 4), "method": SDT_METHOD,
+            "duration_years": float(s.get("years") or 0), "start": s.get("start"), "end": s.get("end"),
+            "rate_pct": float(res["rate"]) / 100, "n_raw": int(s.get("n_days") or 0),
+            "n_kept": int(res.get("n_used_days") or 0), "pct_kept": 100.0,
+            "trend_summary": _sdt_summary_text(res),
+            "export": _sdt_export(job.get("export_base"), res, job.get("power_key")),
+        }
+        calc_secs = (job.get("finished_at") or time.time()) - job.get("started_at", time.time())
+        _track(stage="degradation", mode="advanced", method=SDT_METHOD, status="done",
+               span_days=int(float(s.get("years") or 0) * 365.25), run_s=calc_secs)
+        return [_sdt_result_layout(res, auto=bool(job.get("auto_sdt"))), False,
+                "Calculate Degradation", result_dict, {}, True]
+    finally:
+        lock.release()
+
+
+def _power_only_passthrough(df, mapped, cache_meta, downsample_note):
+    """Step 2 without irradiance: (note, dataframe-filtered value). The data
+    passes through unchanged; the export settings record that it is power only."""
+    _ds_factor = None
+    if downsample_note:
+        _m = re.search(r"downsized ([0-9.]+)\u00d7", str(downsample_note))
+        if _m:
+            try:
+                _ds_factor = float(_m.group(1))
+            except ValueError:
+                _ds_factor = None
+    passed_json = _df_ref(df, "filtered")
+    _filtered_cache_save(df, passed_json, {
+        "filters": [], "filter_params": {}, "power_only": True,
+        "downsize_factor": _ds_factor, "n_before": len(df), "filter_steps": [],
+        "input_path": ((cache_meta or {}).get("orig_path") if _ds_factor else None)
+                      or (cache_meta or {}).get("path"),
+        "mapping": dict(mapped or {}),
+    })
+    _track(stage="filter", mode="advanced", rows=len(df), rows_kept=len(df), filters="power-only")
+    note = status_callout(
+        [html.Strong("No irradiance: filters skipped"),
+         "PV-Copilot's filters need plane-of-array irradiance. Solar Data Tools does its own "
+         "cleaning in Step 3. Click Next step."],
+        tone="warning", margin_top="0")
+    return note, passed_json
+
+
+# Advanced Step 2 without irradiance: skip the filters automatically (no
+# Apply click), so Next step is available at once. When a mapping with
+# irradiance replaces a power-only one, drop the pass-through result so the
+# filters have to be applied.
+@app.callback(
+    Output("data-filter-output", "children", allow_duplicate=True),
+    Output("dataframe-filtered", "data", allow_duplicate=True),
+    Input("mapped-vars-store", "data"),
+    Input("dataframe-store", "data"),
+    State("dataframe-filtered", "data"),
+    State("session-cache-meta", "data"),
+    State("downsample-note", "data"),
+    prevent_initial_call=True,
+)
+def auto_power_only_filter(mapped_vars, df_json, cur_filtered, cache_meta, downsample_note):
+    nu = dash.no_update
+    if not mapped_vars or not df_json:
+        return nu, nu
+    if _has_irradiance(None, mapped_vars):
+        if cur_filtered and (_filtered_cache_load(cur_filtered)[1] or {}).get("power_only"):
+            return "", None
+        return nu, nu
+    try:
+        df = _df_from_store_prefer_cache(df_json, cache_meta)
+    except Exception:
+        return nu, nu
+    if df is None or not (mapped_vars or {}).get("DC Power"):
+        return nu, nu
+    return _power_only_passthrough(df, mapped_vars, cache_meta, downsample_note)
+
+
+# Power only: hide the Step-2 filter settings and the Step-3 metric list with
+# inline styles (the CSS class is-power-only does the same; this also works
+# when a cached stylesheet is still served).
+@app.callback(
+    Output("toggle-filter-settings", "style"),
+    Output("filter-estimate-row", "style"),
+    Output("filter-autofill-note", "style"),
+    Output("filter-split", "style"),
+    Output("filter-apply-row", "style"),
+    Output("metric-choice-heading", "style"),
+    Output("metric-choice-panel", "style"),
+    Output("metric-explanations", "style"),
+    Input("mapped-vars-store", "data"),
+)
+def power_only_visibility(mapped_vars):
+    if mapped_vars and not _has_irradiance(None, mapped_vars):
+        hide = {"display": "none"}
+        return (hide,) * 8
+    return ({}, _FILTER_EST_ROW_STYLE, {"marginBottom": "10px"}, _PANEL_BOX_STYLE,
+            _FILTER_APPLY_ROW_STYLE, {}, _PANEL_BOX_STYLE, {})
+
+
+# Simple mode: live Solar Data Tools progress in a box right under the status
+# bar (same width), refreshed by the PVPRO poll interval.
+@app.callback(
+    Output("simple-sdt-progress", "children"),
+    Input("simple-pvpro-poll-interval", "n_intervals"),
+    Input("simple-pvpro-job", "data"),
+    prevent_initial_call=True,
+)
+def simple_sdt_progress(_n, job_store):
+    job_id = (job_store or {}).get("job_id")
+    job = _pvpro_read_job(job_id) if job_id else None
+    if not job or job.get("kind") != "sdt" or job.get("phase") in ("done", "error", "rendered"):
+        return ""
+    return _sdt_progress_ui(job, max(0.0, time.time() - job.get("started_at", time.time())))
+
+
+# Advanced Step 2 header: "Filters skipped" instead of "Filters applied" when
+# there is no irradiance (the data passes through to Solar Data Tools).
+@app.callback(
+    Output("filter-fold-check", "children"),
+    Output("filter-fold-title", "children"),
+    Output("filter-fold-help", "children"),
+    Input("mapped-vars-store", "data"),
+)
+def filter_fold_title_by_irradiance(mapped_vars):
+    if mapped_vars and not _has_irradiance(None, mapped_vars):
+        return ("\u2013", "Filters skipped",
+                "No irradiance \u2014 Solar Data Tools cleans the data in Step 3")
+    return "\u2713", "Filters applied", "Click to show or hide filter settings"
+
+
+# Advanced Step 3: when the file has no irradiance column, say that the rate
+# will come from Solar Data Tools on the power column, whichever method is
+# ticked (the irradiance-based methods cannot run without irradiance).
+@app.callback(
+    Output("sdt-auto-note", "children"),
+    Output("sdt-auto-note", "style"),
+    Input("mapped-vars-store", "data"),
+    prevent_initial_call=True,
+)
+def gate_sdt_by_irradiance(mapped_vars):
+    if not mapped_vars or _has_irradiance(None, mapped_vars):
+        return "", {"display": "none"}
+    note = status_callout(
+        [html.Strong("No irradiance: power-only fallback"),
+         ("Irradiance is set to \u201cNone (power only)\u201d in Step 1. "
+          if mapped_vars.get(SDT_CHOICE_KEY) else "No irradiance column is mapped. ")
+         + "Calculate Degradation uses Solar Data Tools loss factor analysis on the power "
+         "column alone; it might be less accurate than the irradiance-based methods."],
+        tone="warning", margin_top="0", margin_bottom="12px")
+    return note, {}
+
 
 
 # -----------------------------------------------------------------------------
 # Status labels for each Simple-mode pipeline stage (shown while it runs).
 # -----------------------------------------------------------------------------
 _SIMPLE_STEP_LABELS = {
-    1: "Inspecting data & identifying variables…",
-    2: "Applying default filters…",
+    1: "AI is identifying the columns and checking for data gaps and level shifts…",
+    2: "Filtering; the AI checks for snow, low-sun shading and fault periods…",
     3: "Estimating degradation…",
 }
 
 
 if __name__ == "__main__":
     app.run_server(debug=True, host="0.0.0.0", port=8050)
+
+
+# =============================================================================
+# DATA CORRECTION — segment check and per-segment results
+#
+# Part of Step 1. page_supporting_files/segmentation.py cuts the record
+#   * at every stretch of 90+ days without production data (fixed rule), and
+#   * at abrupt, lasting level shifts of the daily performance ratio: a fixed
+#     rule lists candidates and the LLM picks which, if any, to cut at (the
+#     fixed rule alone decides when the LLM call fails).
+# A cut record gets a switch on its result card: one entry per segment plus
+# "Full record". It opens on the longest segment.
+#   Simple    simple_stage_data runs the check, simple_stage_calc fits every
+#             segment (_seg_views), _simple_result_layout draws the switch.
+#   Advanced  advanced_segmentation_check runs when the column mapping is set
+#             (segmentation-store + the panel above the Step-1 output);
+#             _degradation_impl fits every segment (_adv_seg_wrap).
+# PVPRO and Solar Data Tools still run on the whole record.
+# =============================================================================
+from page_supporting_files import segmentation as _segmod
+
+SEG_TIMEOUT_S = 30
+_SEG_MIN_POINTS = 20       # daily values a segment needs before a rate is fitted
+_SEG_MIN_YEARS = 1.0       # a segment shorter than this is shown but not analysed
+_SEG_FULL_KEY = "all"
+
+
+def _seg_llm(messages):
+    """LLM call for the level-shift verdict (the model picked in the AI-model menu)."""
+    resp, model = _llm_create(messages=messages, where="Level-shift check",
+                              max_tokens=600, timeout=25)
+    return (resp.choices[0].message.content or ""), model
+
+
+def _segmentation_check(df, mapped):
+    """Run the Step-1 level-shift check. Returns segmentation.detect()'s dict,
+    or None when there is no irradiance to normalise by or the check itself
+    failed (it must never block a run)."""
+    try:
+        if df is None or not _has_irradiance(df, mapped):
+            return None
+    except Exception:
+        return None
+    try:
+        return _run_with_timeout(_segmod.detect, df, mapped, llm=_seg_llm,
+                                 timeout=SEG_TIMEOUT_S)
+    except FutureTimeout:
+        try:
+            out = _segmod.detect(df, mapped, llm=None)
+            out["note"] = "LLM check timed out; fixed rule used"
+            return out
+        except Exception as e:
+            usage_log.note_error(e)
+            return None
+    except Exception as e:
+        usage_log.note_error(e)
+        return None
+
+
+def _seg_date(s):
+    try:
+        return pd.Timestamp(s).strftime("%d %b %Y").lstrip("0")
+    except Exception:
+        return str(s)
+
+
+def _seg_cut_text(c):
+    """One cut in words: 'a 442-day data gap (12 Feb 2018 → 1 May 2019)' or
+    'a -3.3 % level shift on 16 Aug 2017'."""
+    if c.get("kind") == "gap":
+        return (f"a {c.get('days', 0):,}-day data gap "
+                f"({_seg_date(c.get('last'))} \u2192 {_seg_date(c['date'])})")
+    if c.get("kind") == "manual":
+        return f"a cut set by hand on {_seg_date(c['date'])}"
+    step = c.get("step_pct")
+    return (f"a {step:+.1f} % level shift on {_seg_date(c['date'])}" if step is not None
+            else f"a level shift on {_seg_date(c['date'])}")
+
+
+def _seg_cuts(seg):
+    cuts = (seg or {}).get("cuts")
+    if cuts:
+        return cuts
+    by_date = {c.get("date"): c for c in (seg or {}).get("candidates") or []}
+    return [{"date": b, "kind": "shift", "step_pct": (by_date.get(b) or {}).get("step_pct")}
+            for b in (seg or {}).get("breakpoints") or []]
+
+
+def _seg_steps_text(seg):
+    """Every cut in words: 'a 237-day data gap (…) and a -3.3 % level shift on …'."""
+    parts = [_seg_cut_text(c) for c in _seg_cuts(seg)]
+    if not parts:
+        return ""
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+def _seg_has_shift(seg):
+    return any(c.get("kind") != "gap" for c in _seg_cuts(seg))
+
+
+def _seg_title(seg):
+    """What the cuts are, in order: 'Data gap, level shift and hand cut'."""
+    names = {"gap": "data gap", "shift": "level shift", "manual": "hand cut"}
+    kinds = []
+    for c in _seg_cuts(seg):
+        k = names.get(c.get("kind"), "cut")
+        if k not in kinds:
+            kinds.append(k)
+    if not kinds:
+        return "No cut"
+    txt = kinds[0] if len(kinds) == 1 else ", ".join(kinds[:-1]) + " and " + kinds[-1]
+    return _cap(txt)
+
+
+def _seg_decided_by(seg):
+    """Who chose the level shifts (gaps are always cut by the fixed rule)."""
+    seg = seg or {}
+
+    def _src(by):
+        by = str(by or "")
+        return f"level shifts judged by {by[4:]}" if by.startswith("llm:") else "fixed rule"
+
+    if seg.get("decided_by") in ("manual", "draft"):
+        if seg.get("edited"):
+            by = str(seg.get("suggested_by") or "")
+            who = by[4:] if by.startswith("llm:") else "the fixed rule"
+            return f"suggested by {who}, edited by hand"
+        return _src(seg.get("suggested_by"))
+    return _src(seg.get("decided_by"))
+
+
+def _seg_why(seg):
+    """Reason line under the switch: the LLM / rule reason for the level
+    shifts, then who decided. Gaps only: the 90-day rule."""
+    if not _seg_has_shift(seg):
+        return "Stretches of 90 days or more without data are always cut."
+    return " ".join(x for x in [(seg or {}).get("reason") or "", f"({_seg_decided_by(seg)})"] if x)
+
+
+def _cap(t):
+    """First letter upper case (every text the user sees starts with a capital)."""
+    t = str(t or "")
+    return t[:1].upper() + t[1:]
+
+
+def _seg_detail_text(seg):
+    """One line for the run details (first letter upper case)."""
+    return _cap(_seg_detail_raw(seg))
+
+
+def _seg_detail_raw(seg):
+    if not seg:
+        return "not run"
+    if not seg.get("checked"):
+        return seg.get("note") or "not run"
+    if seg.get("segmented"):
+        txt = (f"split at {_seg_steps_text(seg)} into {len(seg.get('segments') or [])} "
+               f"segments ({_seg_decided_by(seg) if _seg_has_shift(seg) else 'fixed rule'})")
+    else:
+        n = len(seg.get("candidates") or [])
+        txt = ("no level shift found" if not n else
+               f"{n} candidate date{'s' if n != 1 else ''} checked, none kept "
+               f"({_seg_decided_by(seg)})")
+    if seg.get("reason") and (not seg.get("segmented") or _seg_has_shift(seg)):
+        txt += f" — {seg['reason']}"
+    if seg.get("note"):
+        txt += f" [{seg['note']}]"
+    return txt
+
+
+def _seg_rate(daily):
+    """(rate %/yr, figure, method) for one daily series: YoY when the span
+    allows it, else linear regression — the same fallback as the full record."""
+    rd, fig, used = np.nan, None, "YOY"
+    if _yoy_possible(daily):
+        rd, fig = compute_yoy(daily, rolling_window=30, iqr_multiplier=1.5)
+    if rd is None or not np.isfinite(rd):
+        rd, fig = compute_lr(daily)
+        used = "LR"
+    return rd, fig, used
+
+
+def _seg_slice_daily(daily, s):
+    a = pd.Timestamp(s["start"])
+    b = pd.Timestamp(s["end"]) + pd.Timedelta(days=1)
+    return daily[(daily.index >= a) & (daily.index < b)]
+
+
+def _seg_too_short(d):
+    """Reason string when a segment's daily series cannot carry a rate, else None."""
+    span = _daily_span_years(d) if d is not None and len(d) else None
+    if d is None or len(d) < _SEG_MIN_POINTS or span is None \
+            or span * 365.25 < _MIN_DAYS_FOR_ANY_ANALYSIS:
+        return ("Too little filtered data in this segment for a rate "
+                "(at least 3 months are needed).")
+    return None
+
+
+def _seg_skip_note(s):
+    """Reason string when a segment is too short to analyse at all (under
+    _SEG_MIN_YEARS from its first to its last day with data), else None."""
+    yrs = s.get("years") or 0
+    if yrs < _SEG_MIN_YEARS:
+        return (f"Shorter than one year ({yrs:.1f} yr), so not analysed: a rate from under "
+                "a year of data follows the season more than the degradation.")
+    return None
+
+
+def _seg_status_text(v):
+    """Text under a segment's name on the switch when it has no rate."""
+    return "Not analysed (< 1 yr)" if v.get("skipped") else "No rate"
+
+
+def _seg_default_view(views, seg):
+    """Key of the view the switch opens on: the longest segment that has a
+    rate, else the full record."""
+    years = {s["key"]: s.get("years") or 0 for s in (seg or {}).get("segments") or []}
+    rated = [v for v in views if v["key"] != _SEG_FULL_KEY and v.get("rate_pct") is not None]
+    if not rated:
+        return _SEG_FULL_KEY
+    return max(rated, key=lambda v: years.get(v["key"], 0))["key"]
+
+
+def _seg_views(stash, seg, df_good, daily, seg_base=None):
+    """Add the per-segment results to a finished Simple (YoY / LR) stash.
+
+    stash["views"] gets one entry per segment plus the full record, and
+    stash["default_view"] the key to open on. The top-level rate stays the
+    full-record one (the code export replays the full record)."""
+    if not seg:
+        return stash
+    stash["segmentation"] = {k: seg.get(k) for k in (
+        "checked", "segmented", "breakpoints", "cuts", "gaps", "segments", "longest",
+        "candidates", "potential", "decided_by", "reason", "note", "secs")}
+    if not seg.get("segmented") or daily is None or not len(daily):
+        return stash
+    views = []
+    for s in seg["segments"]:
+        part = _segmod.slice_segment(df_good, s)
+        d = _seg_slice_daily(daily, s)
+        span = _daily_span_years(d) if len(d) else None
+        v = {"key": s["key"], "label": s["label"], "seg_start": s["start"], "seg_end": s["end"],
+             "rate_pct": None, "method": None, "fig": None,
+             "note": _seg_skip_note(s) or _seg_too_short(d), "skipped": bool(_seg_skip_note(s)),
+             "n_kept": int(len(part)), "n_base": (seg_base or {}).get(s["key"]),
+             "daily_span_years": span, "n_daily": int(len(d))}
+        if len(part):
+            a, b = part.index.min(), part.index.max()
+            v.update(start=a.strftime("%Y-%m-%d"), end=b.strftime("%Y-%m-%d"),
+                     duration_years=float((b - a).days / 365.25),
+                     effective_years=(lambda e: {"span": e[0], "with_data": e[1], "gaps": e[2]}
+                                      if e else None)(_effective_years(part.index)))
+        else:
+            v.update(start=s["start"], end=s["end"], duration_years=0.0, effective_years=None)
+        if v["note"] is None:
+            try:
+                rd, fig, used = _run_with_timeout(_seg_rate, d)
+            except Exception as e:
+                usage_log.note_error(e)
+                rd, fig, used = np.nan, None, None
+            if rd is not None and np.isfinite(rd):
+                v.update(rate_pct=float(rd) / 100, method=used,
+                         fig=fig.to_json() if fig is not None else None)
+            else:
+                v["note"] = "No rate could be fitted to this segment."
+        views.append(v)
+    views.append({"key": _SEG_FULL_KEY, "label": "Full record"})
+    stash["views"] = views
+    stash["default_view"] = _seg_default_view(views, seg)
+    # AI diagnosis / chat read trend_summary: tell them about the split.
+    per = "; ".join(
+        f"{v['label']} ({v['seg_start']} to {v['seg_end']}): "
+        + (f"{v['rate_pct'] * 100:+.2f}%/yr by {v['method']}" if v.get("rate_pct") is not None
+           else ("not analysed, shorter than one year" if v.get("skipped") else "no rate"))
+        for v in views if v["key"] != _SEG_FULL_KEY)
+    shown = next((v["label"] for v in views if v["key"] == stash["default_view"]), "Full record")
+    stash["trend_summary"] = (
+        f"{stash.get('trend_summary') or ''}\n"
+        f"Segment check (Step 1): record split at {_seg_steps_text(seg)}. "
+        f"{_seg_why(seg)} Rates by segment: {per}. "
+        f"Full record: {stash['rate_pct'] * 100:+.2f}%/yr. The result card opens on {shown}.")
+    return stash
+
+
+def _seg_view(stash, key):
+    for v in (stash or {}).get("views") or []:
+        if v.get("key") == key:
+            return v
+    return None
+
+
+def _seg_month(d):
+    try:
+        return pd.Timestamp(d).strftime("%b %Y")
+    except Exception:
+        return str(d)
+
+
+def _seg_cut_short(c):
+    """One cut in a few words, for the one-line summary."""
+    if c.get("kind") == "gap":
+        return f"{c.get('days', 0):,}-day data gap ({_seg_month(c.get('last'))} \u2013 {_seg_month(c['date'])})"
+    if c.get("kind") == "manual":
+        return f"hand cut ({_seg_date(c['date'])})"
+    step = c.get("step_pct")
+    return (f"{step:+.1f} % level shift ({_seg_date(c['date'])})" if step is not None
+            else f"level shift ({_seg_date(c['date'])})")
+
+
+def _seg_summary(seg, n_seg=None):
+    """'Split into 3 segments: 131-day data gap (Aug 2013 – Jan 2014), -4.7 % level shift (20 Jun 2016).'"""
+    cuts = _seg_cuts(seg)
+    n = n_seg if n_seg is not None else len(cuts) + 1
+    return f"Split into {n} segments: " + ", ".join(_seg_cut_short(c) for c in cuts) + "."
+
+
+def _seg_why_tip(seg, advanced_link=False):
+    """'Why?' with the details in a hover card: every cut, the LLM / rule
+    reason, who decided, the 1-year rule, and in Simple mode a link to
+    Advanced mode, where the cuts can be changed by hand."""
+    rows = [html.Div([html.B("Cuts")])] + [html.Div("\u2022 " + _cap(_seg_cut_text(c)))
+                                            for c in _seg_cuts(seg)]
+    if not _seg_cuts(seg):
+        rows.append(html.Div("\u2022 None"))
+    if _seg_has_shift(seg) and (seg or {}).get("reason"):
+        rows.append(html.Div([html.B("Why "), seg["reason"]]))
+    if any(c.get("kind") == "gap" for c in _seg_cuts(seg)):
+        rows.append(html.Div("Stretches of 90 days or more without data are always cut."))
+    if _seg_potential(seg):
+        rows.append(html.Div([html.B("Not cut "), _seg_pot_sentence(_seg_potential(seg), simple=advanced_link)]))
+    if (seg or {}).get("edited"):
+        ch = []
+        if seg.get("added_by_hand"):
+            ch.append("added " + ", ".join(_seg_date(d) for d in seg["added_by_hand"]))
+        if seg.get("removed_by_hand"):
+            ch.append("removed " + ", ".join(_seg_date(d) for d in seg["removed_by_hand"]))
+        rows.append(html.Div([html.B("Changed by hand "), _cap("; ".join(ch))]))
+    rows.append(html.Div([html.B("Decided by "), _cap(_seg_decided_by(seg))]))
+    rows.append(html.Div("Segments shorter than one year are not analysed.",
+                         className="pvc-fact-tip-note"))
+    if advanced_link:
+        rows.append(html.Div("Change the cuts by hand in Advanced mode, Step 1 \u2192",
+                             className="pvc-fact-tip-link",
+                             **{"data-pvc-click": "simple-result-advanced"}))
+    return html.Span([html.Span("Why?", className="pvc-seg-why-btn"),
+                      html.Div(rows, className="pvc-seg-why-tip")], className="pvc-seg-why")
+
+
+def _seg_switch(prefix, views, active, seg, rates=None):
+    """The segment switch: a one-line reason and one button per view.
+    `rates` maps a view key to the text under its name (Advanced passes its
+    own); by default it is the view's dates and rate."""
+    n_seg = sum(1 for v in views if v["key"] != _SEG_FULL_KEY)
+
+    def _sub(v):
+        if rates is not None:
+            return rates.get(v["key"], "")
+        if v["key"] == _SEG_FULL_KEY:
+            return "All data, across the cuts"
+        r = f"{v['rate_pct'] * 100:+.2f} %/yr" if v.get("rate_pct") is not None else _seg_status_text(v)
+        return f"{v['seg_start'][:7]} → {v['seg_end'][:7]} · {r}"
+
+    buttons = [html.Button(
+        [html.Span(v["label"], className="pvc-seg-btn-name" + (" pvc-seg-skip" if v.get("skipped") else "")),
+         html.Span(_sub(v), className="pvc-seg-btn-sub")],
+        id={"type": f"{prefix}-seg-btn", "key": v["key"]}, n_clicks=0,
+        className="pvc-seg-btn is-active" if v["key"] == active else "pvc-seg-btn",
+    ) for v in views]
+    # in the app's message style (warning): title = what the cuts are
+    lead = status_callout([
+        html.Strong(_seg_title(seg)),
+        [html.Span(_seg_summary(seg, n_seg) + " "
+                   + (f"Potential level shift not cut: {'; '.join(_seg_pot_text(p) for p in _seg_potential(seg))}. "
+                      if _seg_potential(seg) else "")),
+         _seg_why_tip(seg, advanced_link=(prefix == "simple")),
+         *([html.Span("Adjust in Advanced \u2192", className="pvc-seg-adv-link",
+                      **{"data-pvc-click": "simple-result-advanced"})] if prefix == "simple" else [])],
+    ], tone="warning", margin_bottom="10px")
+    return html.Div([lead, html.Div(buttons, className="pvc-seg-switch")],
+                    className="pvc-seg-bar slide-in-up")
+
+
+def _seg_arr(v):
+    """A plotly trace array as numpy. After a JSON round trip plotly >= 6
+    holds numeric arrays as {"dtype", "bdata"} (base64), not as a list."""
+    if isinstance(v, dict) and "bdata" in v:
+        a = np.frombuffer(base64.b64decode(v["bdata"]), dtype=np.dtype(v.get("dtype", "f8")))
+        return a.astype(float)
+    return np.asarray(v)
+
+
+_SEG_GAP_FILL = "rgba(139,157,192,.18)"     # no data
+_SEG_SHORT_FILL = "rgba(244,114,182,.14)"   # segment under one year (light pink)
+
+
+def _seg_mark_short(fig, segments):
+    """Shade every segment shorter than one year (light pink; the legend says
+    what it is, see _seg_legend_keys). Returns True if any was shaded."""
+    any_short = False
+    for sg in segments or []:
+        if (sg.get("years") or 0) >= _SEG_MIN_YEARS:
+            continue
+        a = pd.Timestamp(sg["start"])
+        b = pd.Timestamp(sg["end"]) + pd.Timedelta(days=1)
+        fig.add_vrect(x0=a, x1=b, fillcolor=_SEG_SHORT_FILL, line_width=0, layer="below")
+        any_short = True
+    return any_short
+
+
+def _seg_legend_keys(fig, gap=False, short=False):
+    """Legend entries (colour patches) for the shaded areas."""
+    def key(name, color):
+        fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", name=name, hoverinfo="skip",
+                                 marker=dict(symbol="square", size=13, color=color,
+                                             line=dict(width=0))))
+    if gap:
+        key("No data", "rgba(139,157,192,.45)")
+    if short:
+        key("Under 1 yr, not analysed", "rgba(244,114,182,.40)")
+
+
+_SEG_POT_COLOR = "#1d4ed8"     # potential level shift (not cut): blue dotted line
+
+
+def _seg_potential(seg, cuts=None):
+    """Potential level shifts of the check (lasting downward steps of 4-10 %, not cut),
+    without the dates that are cut (by the check or by hand)."""
+    taken = {c.get("date") for c in (cuts if cuts is not None else _seg_cuts(seg))}
+    return [p for p in ((seg or {}).get("potential") or []) if p.get("date") not in taken]
+
+
+def _seg_pot_text(p):
+    return f"{p['step_pct']:+.1f} % on {_seg_date(p['date'])}"
+
+
+def _seg_pot_lines(fig, pots):
+    """Amber dotted line per potential level shift, its step on top, one legend entry."""
+    for p in pots:
+        fig.add_shape(type="line", xref="x", yref="paper", x0=p["date"], x1=p["date"], y0=0, y1=1,
+                      line=dict(color=_SEG_POT_COLOR, width=1.6, dash="dot"))
+        fig.add_annotation(x=p["date"], y=1, xref="x", yref="paper", text=f"{p['step_pct']:+.1f} %",
+                           showarrow=False, yanchor="bottom", xanchor="center",
+                           font=dict(size=10.5, color=_SEG_POT_COLOR))
+    if pots:
+        fig.add_trace(go.Scatter(x=[None], y=[None], mode="lines", hoverinfo="skip",
+                                 name="Potential level shift (not cut)",
+                                 line=dict(color=_SEG_POT_COLOR, width=2, dash="dot")))
+
+
+def _seg_pot_sentence(pots, simple=False):
+    """Plain text for the potential level shifts."""
+    one = len(pots) == 1
+    return ((f"Potential level shift{'s' if not one else ''} not cut: "
+             + "; ".join(_seg_pot_text(p) for p in pots) + ". ")
+            + f"A lasting drop under 10 % is counted as performance loss and stays in the rate; "
+            + f"if {'it was' if one else 'one was'} a change of equipment, cut it by hand in "
+            + ("Advanced mode, Step 1." if simple else "Step 1 (Data correction)."))
+
+
+def _seg_decorate_fig(fig, seg, view=None, full_fig=None):
+    """Mark the breakpoints on a trend figure. On a segment view the rest of
+    the record's daily points are added in grey, so the shift itself is visible."""
+    if fig is None:
+        return fig
+    seg_view = bool(view) and view.get("key") != _SEG_FULL_KEY
+    try:
+        if seg_view and full_fig is not None and len(full_fig.data):
+            fx = pd.to_datetime(pd.Series(list(_seg_arr(full_fig.data[0].x))))
+            fy = np.asarray(_seg_arr(full_fig.data[0].y), dtype=float)
+            a = pd.Timestamp(view["seg_start"])
+            b = pd.Timestamp(view["seg_end"]) + pd.Timedelta(days=1)
+            out = ((fx < a) | (fx >= b)).to_numpy()
+            if out.any():
+                fig.add_trace(go.Scatter(
+                    x=fx[out], y=fy[out], mode="markers", name="Other segments",
+                    marker=dict(size=6, opacity=0.55, color="#c5cedb"), hoverinfo="skip"))
+        for c in _seg_cuts(seg):
+            if c.get("kind") == "gap":
+                # shade the stretch without data
+                g0, g1 = pd.Timestamp(c.get("last")), pd.Timestamp(c["date"])
+                fig.add_vrect(x0=g0, x1=g1, fillcolor=_SEG_GAP_FILL,
+                              line_width=0, layer="below")
+            else:
+                b = c["date"]
+                fig.add_shape(type="line", xref="x", yref="paper", x0=b, x1=b, y0=0, y1=1,
+                              line=dict(color="rgba(69,85,118,.78)", width=1.4, dash="dash"))
+                fig.add_annotation(x=b, y=1, xref="x", yref="paper",
+                                   text="Hand cut" if c.get("kind") == "manual" else "Level shift",
+                                   showarrow=False, yanchor="bottom", xanchor="center",
+                                   font=dict(size=10.5, color="#455576"))
+        _seg_pot_lines(fig, _seg_potential(seg))
+        short = _seg_mark_short(fig, (seg or {}).get("segments"))
+        _seg_legend_keys(fig, gap=any(c.get("kind") == "gap" for c in _seg_cuts(seg)), short=short)
+    except Exception as e:           # decoration only; never lose the chart over it
+        usage_log.note_error(e)
+    return fig
+
+
+@app.callback(
+    Output("simple-seg-view", "children"),
+    Output({"type": "simple-seg-btn", "key": ALL}, "className"),
+    Input({"type": "simple-seg-btn", "key": ALL}, "n_clicks"),
+    State({"type": "simple-seg-btn", "key": ALL}, "id"),
+    State("simple-stash", "data"),
+    prevent_initial_call=True,
+)
+def switch_simple_segment(_clicks, button_ids, stash):
+    """Simple result: show the segment (or the full record) picked on the switch."""
+    trigger = ctx.triggered_id
+    if (not isinstance(trigger, dict) or not ctx.triggered
+            or not ctx.triggered[0].get("value") or not (stash or {}).get("views")):
+        return dash.no_update, dash.no_update
+    key = trigger.get("key")
+    view = _seg_view(stash, key)
+    if view is None:
+        return dash.no_update, dash.no_update
+    classes = ["pvc-seg-btn is-active" if b.get("key") == key else "pvc-seg-btn"
+               for b in (button_ids or [])]
+    return _simple_result_cards(stash, view), classes
+
+
+# ---- Advanced mode ----------------------------------------------------------
+def _seg_map_key(mapped):
+    """The mapping the check depends on (a new mapping means a new check)."""
+    return "|".join(str((mapped or {}).get(k) or "")
+                    for k in ("Time", "DC Power", "Irradiance", "Module temperature"))
+
+
+@app.callback(
+    Output("seg-suggest-store", "data", allow_duplicate=True),
+    Input("mapped-vars-store", "data"),
+    State("seg-suggest-store", "data"),
+    State("dataframe-store", "data"),
+    State("session-cache-meta", "data"),
+    prevent_initial_call=True,
+)
+def advanced_segmentation_recheck(mapped, suggest, df_json, cache_meta):
+    """Advanced Step 1: run the segment check again when the column mapping
+    changes after prescreening (Apply mapping, a restored session).
+    Prescreening itself runs the check (with a status line)."""
+    if not mapped or not df_json:
+        return {}
+    if (suggest or {}).get("mapping_key") == _seg_map_key(mapped):
+        return dash.no_update
+    try:
+        # the full-resolution original when Step 1 downsized (block means blur a step)
+        _orig = (cache_meta or {}).get("orig_path")
+        df = _session_cache_load(_orig) if _orig else None
+        if df is None:
+            df = _df_from_store_prefer_cache(df_json, cache_meta)
+    except Exception:
+        return {}
+    seg = _segmentation_check(df, mapped) or {}
+    if seg:
+        seg["mapping_key"] = _seg_map_key(mapped)
+    return seg
+
+
+def _seg_msg(tone, title, text):
+    """Editor message in the app's message style (status_callout)."""
+    return status_callout([html.Strong(title + " "), text], tone=tone,
+                          margin_bottom="0", margin_top="10px")
+
+
+def _seg_pending_msg():
+    return _seg_msg("warning", "Not applied yet.", "Press Apply to use these cuts in Step 3.")
+
+
+def _seg_suggested_cuts(suggest):
+    return [dict(c) for c in ((suggest or {}).get("cuts") or [])]
+
+
+def _seg_cuts_equal(a, b):
+    return sorted(c.get("date") for c in (a or [])) == sorted(c.get("date") for c in (b or []))
+
+
+def _seg_parse_date(text, suggest):
+    """'YYYY-MM-DD' (or anything pandas reads) inside the record -> (date, None)
+    or (None, why)."""
+    try:
+        d = pd.Timestamp(str(text).strip()).normalize()
+    except Exception:
+        return None, "Type a date as YYYY-MM-DD, or click the chart."
+    days = (suggest or {}).get("days") or []
+    if days and not (days[0] < d.strftime("%Y-%m-%d") <= days[-1]):
+        return None, f"The date must lie inside the record ({days[0]} to {days[-1]})."
+    return d.strftime("%Y-%m-%d"), None
+
+
+@app.callback(
+    Output("seg-draft-store", "data"),
+    Output("segmentation-store", "data"),
+    Output("adv-seg-note", "children"),
+    Output("adv-seg-add-date", "value"),
+    Input("seg-suggest-store", "data"),
+    Input("adv-seg-add-btn", "n_clicks"),
+    Input("adv-seg-reset-btn", "n_clicks"),
+    Input({"type": "adv-seg-cut-del", "i": ALL}, "n_clicks"),
+    Input("adv-seg-apply-btn", "n_clicks"),
+    Input({"type": "adv-seg-pot-add", "date": ALL}, "n_clicks"),
+    State("seg-draft-store", "data"),
+    State("adv-seg-add-date", "value"),
+    prevent_initial_call=True,
+)
+def edit_step1_segments(suggest, _add, _reset, _dels, _apply, _pots, draft, add_date):
+    """Advanced Step 1 hand editor. A new suggestion is taken as it is (the
+    draft and what Step 3 uses); Add / × / Reset change the draft only; Apply
+    makes Step 3 use the draft."""
+    nu = dash.no_update
+    trig = ctx.triggered_id
+    draft = list(draft or [])
+    if trig == "seg-suggest-store":
+        if not (suggest or {}).get("checked"):
+            return [], {}, "", None
+        return _seg_suggested_cuts(suggest), _segmod.strip_series(suggest), "", None
+    if not (suggest or {}).get("checked") or not ctx.triggered or not ctx.triggered[0].get("value"):
+        return nu, nu, nu, nu
+    if trig == "adv-seg-add-btn":
+        if not add_date:
+            return nu, nu, _seg_msg("error", "No date picked.",
+                                    "Drag on the chart or pick a date in the box."), nu
+        d, why = _seg_parse_date(add_date, suggest)
+        if why:
+            return nu, nu, _seg_msg("error", "Date outside the record.", why), nu
+        if any(c.get("date") == d for c in draft):
+            return nu, nu, _seg_msg("error", "Cut already there.", f"There is already a cut on {d}."), nu
+        draft = sorted(draft + [{"date": d, "kind": "manual"}], key=lambda c: c["date"])
+        return draft, nu, _seg_pending_msg(), None
+    if isinstance(trig, dict) and trig.get("type") == "adv-seg-pot-add":
+        d = trig.get("date")
+        p = next((p for p in (suggest.get("potential") or []) if p.get("date") == d), None)
+        if p is None or any(c.get("date") == d for c in draft):
+            return nu, nu, nu, nu
+        draft = sorted(draft + [{"date": d, "kind": "shift", "step_pct": p.get("step_pct")}],
+                       key=lambda c: c["date"])
+        return draft, nu, _seg_pending_msg(), nu
+    if trig == "adv-seg-reset-btn":
+        return (_seg_suggested_cuts(suggest), nu,
+                _seg_msg("warning", "Back to the suggestion.", "Press Apply to use it in Step 3."), nu)
+    if isinstance(trig, dict) and trig.get("type") == "adv-seg-cut-del":
+        i = trig.get("i")
+        draft = [c for k, c in enumerate(draft) if k != i]
+        return draft, nu, _seg_pending_msg(), nu
+    if trig == "adv-seg-apply-btn":
+        if _seg_cuts_equal(draft, suggest.get("cuts")):
+            applied = _segmod.strip_series(suggest)
+        else:
+            try:
+                applied = _segmod.segments_from_cuts(suggest, draft)
+            except Exception as e:
+                return nu, nu, _seg_msg("error", "Could not apply.", str(e)), nu
+        n = len(applied.get("segments") or [])
+        msg = _seg_msg("success", "Applied.",
+                       f"{n} segments; run Step 3 (again) to get their rates." if n > 1 else
+                       "The record is analysed as one piece; run Step 3 (again).")
+        return nu, applied, msg, nu
+    return nu, nu, nu, nu
+
+
+_SEG_COLORS = ("#2f6bff", "#8fb4f6")   # segments alternate dark / light blue (site palette)
+
+
+def _seg_step1_figure(suggest, segs, cuts, active, picked=None):
+    """Daily performance ratio, coloured by segment, with the cuts marked.
+    Always the whole record; the active segment is highlighted (the others fade)."""
+    x = pd.to_datetime(pd.Series((suggest.get("daily") or {}).get("x") or []))
+    y = np.asarray((suggest.get("daily") or {}).get("y") or [], dtype=float)
+    fig = go.Figure()
+    for k, sg in enumerate(segs):
+        m = ((x >= pd.Timestamp(sg["start"])) & (x <= pd.Timestamp(sg["end"]))).to_numpy()
+        short = (sg.get("years") or 0) < _SEG_MIN_YEARS
+        on = sg["key"] == active or active == _SEG_FULL_KEY
+        fig.add_trace(go.Scatter(
+            x=x[m], y=y[m], mode="markers", name=sg["label"], showlegend=False,
+            marker=dict(size=6 if on and active != _SEG_FULL_KEY else 5,
+                        # one blue for every segment; the picked one stays strong, the others fade
+                        color="#c5cedb" if short else _SEG_COLORS[0],
+                        opacity=0.85 if on else 0.18),
+            hovertemplate="%{x|%Y-%m-%d}: %{y:.3f}<extra>" + sg["label"] + "</extra>"))
+        if sg["key"] == active and active != _SEG_FULL_KEY:
+            fig.add_vrect(x0=pd.Timestamp(sg["start"]), x1=pd.Timestamp(sg["end"]) + pd.Timedelta(days=1),
+                          fillcolor="rgba(47,107,255,.07)", line_width=0, layer="below")
+    for c in cuts:
+        if c.get("kind") == "gap" and c.get("last"):
+            fig.add_vrect(x0=c["last"], x1=c["date"], fillcolor=_SEG_GAP_FILL,
+                          line_width=0, layer="below")
+        else:
+            fig.add_vline(x=c["date"], line=dict(color="#1c2540", width=1.4,
+                                                 dash="dot" if c.get("kind") == "manual" else "dash"))
+    _seg_pot_lines(fig, _seg_potential(suggest, cuts))
+    short = _seg_mark_short(fig, segs)
+    _seg_legend_keys(fig, gap=any(c.get("kind") == "gap" and c.get("last") for c in cuts), short=short)
+    if picked:   # same name as the line assets/pvc_seg_drag.js draws while dragging
+        fig.add_shape(type="line", xref="x", yref="paper", x0=picked, x1=picked, y0=0, y1=1,
+                      line=dict(color="#2f6bff", width=2), name="pvc-pick")
+        fig.add_annotation(x=picked, y=1, xref="x", yref="paper", text="Picked: " + str(picked)[:10],
+                           showarrow=False, yanchor="bottom", font=dict(size=11, color="#2f6bff"),
+                           name="pvc-pick")
+    fig.update_layout(height=320, margin=dict(l=56, r=16, t=18, b=60), showlegend=True,
+                      legend=dict(orientation="h", x=0.5, xanchor="center", y=-0.16, yanchor="top",
+                                  bgcolor="rgba(0,0,0,0)", font=dict(size=11.5)),
+                      paper_bgcolor="#ffffff", plot_bgcolor="#ffffff",
+                      font=dict(family="Archivo, Arial, sans-serif", size=12, color=INK_SOFT),
+                      hovermode="closest", dragmode=False)   # dragging places a cut (pvc_seg_drag.js)
+    fig.update_yaxes(title="Performance ratio (median = 1)", gridcolor="rgba(105,135,180,0.18)",
+                     zeroline=False, range=[0.75, 1.2] if len(y) and np.nanmin(y) > 0.75 and np.nanmax(y) < 1.2 else None)
+    fig.update_xaxes(gridcolor="rgba(105,135,180,0.18)", zeroline=False)
+    return fig
+
+
+@app.callback(
+    Output("adv-seg-card", "style"),
+    Output("adv-seg-head", "children"),
+    Output("adv-seg-s1-switch", "children"),
+    Output("adv-seg-graph", "figure"),
+    Output("adv-seg-cuts", "children"),
+    Output("adv-seg-graph-head", "children"),
+    Input("seg-suggest-store", "data"),
+    Input("seg-draft-store", "data"),
+    Input("segmentation-store", "data"),
+    Input("seg-s1-active", "data"),
+    Input("adv-seg-add-date", "value"),
+)
+def render_step1_segments(suggest, draft, applied, active, picked):
+    """Advanced Step 1 data-correction card: what the check suggests (short
+    line, details on hover), the segments of the current cuts as a switch
+    that zooms the chart, the chart, and the cut list of the editor."""
+    hide = ({"display": "none"}, "", "", go.Figure(), "", "")
+    if not (suggest or {}).get("checked") or not (suggest.get("days")):
+        return hide
+    draft = list(draft or [])
+    # Nothing cut (no suggestion, no hand cut): the card is not shown at all.
+    if (not suggest.get("segmented") and not draft and not (applied or {}).get("cuts")
+            and not suggest.get("potential")):
+        return hide
+    try:
+        cur = _segmod.segments_from_cuts(suggest, draft, decided_by="draft")
+    except Exception:
+        return hide
+    segs = cur["segments"]
+    if active not in {sg["key"] for sg in segs}:
+        active = _SEG_FULL_KEY
+
+    # ---- head: what the check suggests, and what is applied
+    if suggest.get("segmented"):
+        line = [html.Span("Suggested. ", className="pvc-seg-lead-title"),
+                html.Span(_seg_summary(suggest) + " "), _seg_why_tip(suggest)]
+    else:
+        n = len(suggest.get("candidates") or [])
+        line = [html.Span("No cut suggested. ", className="pvc-seg-lead-title"),
+                html.Span("No data gap of 90 days or more and no lasting level shift"
+                          + (f" ({n} candidate date{'s' if n != 1 else ''} checked)" if n else "")
+                          + ". You can still add cuts by hand. "
+                          + (_seg_pot_sentence(suggest.get("potential")) + " " if suggest.get("potential") else "")),
+                _seg_why_tip(suggest)]
+    if not applied:
+        state = "Not applied"
+    elif not _seg_cuts_equal(draft, applied.get("cuts")):
+        state = "Edited, not applied yet"
+    elif applied.get("edited"):
+        state = "Applied (suggestion edited by hand)"
+    else:
+        state = "Applied (suggestion)"
+    head = html.Div([
+        html.Div([html.Span("Data correction", className="pvc-seg-card-title"),
+                  html.Span(state, className="pvc-seg-state" + (" is-pending" if "Not" in state or "not" in state else ""))],
+                 className="pvc-seg-card-top"),
+        html.Div(line, className="pvc-seg-lead"),
+        *([html.Div(_cap(suggest["note"]), className="pvc-seg-edit-hint")] if suggest.get("note") else []),
+    ])
+
+    # ---- switch over the CURRENT cuts (zooms the chart)
+    views = [{"key": sg["key"], "label": sg["label"], "seg_start": sg["start"], "seg_end": sg["end"],
+              "skipped": (sg.get("years") or 0) < _SEG_MIN_YEARS} for sg in segs]
+    switch = ""
+    if len(segs) > 1:
+        buttons = [html.Button(
+            [html.Span(v["label"], className="pvc-seg-btn-name" + (" pvc-seg-skip" if v["skipped"] else "")),
+             html.Span(f"{v['seg_start'][:7]} \u2192 {v['seg_end'][:7]} · {sg['years']:.1f} yr"
+                       + (" · Not analysed" if v["skipped"] else ""), className="pvc-seg-btn-sub")],
+            id={"type": "s1seg-btn", "key": v["key"]}, n_clicks=0,
+            className="pvc-seg-btn is-active" if v["key"] == active else "pvc-seg-btn")
+            for v, sg in zip(views, segs)]
+        buttons.append(html.Button(
+            [html.Span("Full record", className="pvc-seg-btn-name"),
+             html.Span(f"{segs[0]['start'][:7]} \u2192 {segs[-1]['end'][:7]}", className="pvc-seg-btn-sub")],
+            id={"type": "s1seg-btn", "key": _SEG_FULL_KEY}, n_clicks=0,
+            className="pvc-seg-btn is-active" if active == _SEG_FULL_KEY else "pvc-seg-btn"))
+        switch = html.Div(buttons, className="pvc-seg-switch")
+
+    # ---- cut chips
+    kind_txt = {"gap": "Data gap", "shift": "Level shift", "manual": "Set by hand"}
+    chips = [html.Span([
+        html.Span(f"{c['date']} · {kind_txt.get(c.get('kind'), c.get('kind'))}"
+                  + (f" {c['step_pct']:+.1f} %" if c.get("kind") == "shift" and c.get("step_pct") is not None else "")),
+        html.Button("\u00d7", id={"type": "adv-seg-cut-del", "i": i}, n_clicks=0,
+                    className="pvc-seg-chip-x", title="Remove this cut"),
+    ], className="pvc-seg-chip" + (" is-manual" if c.get("kind") == "manual" else ""))
+        for i, c in enumerate(cur["cuts"])]
+    if not chips:
+        chips = [html.Span("No cuts: the record is analysed as one piece.", className="pvc-seg-edit-hint")]
+    chips += [html.Span([
+        html.Span(f"{p['date']} · Potential level shift {p['step_pct']:+.1f} % (not cut)"),
+        html.Button("Cut here", id={"type": "adv-seg-pot-add", "date": p["date"]}, n_clicks=0,
+                    className="pvc-seg-chip-add", title="Add a cut at this date"),
+    ], className="pvc-seg-chip is-potential") for p in _seg_potential(suggest, cur["cuts"])]
+    # ---- chart heading: what the y axis is, on hover
+    info = suggest.get("info") or {}
+    gmin = info.get("irradiance_min")
+    how = [html.Div([html.B("Each point is one day: "),
+                     "the day's measured power divided by its irradiance (insolation-weighted), "
+                     "scaled so that the median day is 1. A drop of 0.05 means 5 % less output "
+                     "for the same sunlight."]),
+           html.Div("Corrected to 25 °C module temperature with γ = −0.4 %/°C." if info.get("temperature_corrected")
+                    else "No module temperature in this file, so no temperature correction."),
+           html.Div([html.B("Light filtering only: "),
+                     f"readings with irradiance of at least {gmin:.0f} W/m² (half of the clear-day peak)"
+                     if gmin else "readings in the upper half of the irradiance range",
+                     ", power above 0, ratio within 0.3–1.7 × its median; a day needs 2 such readings."]),
+           html.Div("The Step 2 filters (clear sky, clipping, outliers) are not applied here; this "
+                    "series is only used to find long gaps and lasting level shifts.",
+                    className="pvc-fact-tip-note")]
+    graph_head = [html.Span("Daily performance ratio", className="pvc-seg-graph-title"),
+                  html.Span([html.Span("How is it computed?", className="pvc-seg-why-btn"),
+                             html.Div(how, className="pvc-seg-why-tip")], className="pvc-seg-why")]
+    days = suggest["days"]
+    picked_ok = str(picked)[:10] if picked and days[0] < str(picked)[:10] <= days[-1] else None
+    return ({}, head, switch, _seg_step1_figure(suggest, segs, cur["cuts"], active, picked_ok), chips,
+            graph_head)
+
+
+@app.callback(
+    Output("seg-s1-active", "data"),
+    Input({"type": "s1seg-btn", "key": ALL}, "n_clicks"),
+    prevent_initial_call=True,
+)
+def select_step1_segment(_clicks):
+    """Segment switch in Step 1: which segment the chart zooms to."""
+    trig = ctx.triggered_id
+    if not isinstance(trig, dict) or not ctx.triggered or not ctx.triggered[0].get("value"):
+        return dash.no_update
+    return trig.get("key")
+
+
+app.clientside_callback(
+    """function(a, b) {
+        setTimeout(function () { window.dispatchEvent(new Event('resize')); }, 60);
+        return window.dash_clientside.no_update;
+    }""",
+    Output("seg-resize-dummy", "data"),
+    Input({"type": "adv-seg-pane", "key": ALL}, "style"),
+    # pattern ids may match nothing; a fixed id that is not on the page would
+    # raise "nonexistent object" (simple-seg-view exists only with segments)
+    Input({"type": "simple-seg-btn", "key": ALL}, "className"),
+    prevent_initial_call=True,
+)
+
+
+def _adv_fallback_note(requested, used, daily, what="segment"):
+    """Callout for 'the chosen method could not fit, <used> is shown instead'."""
+    if not used or used == requested:
+        return None
+    if requested == "YOY":
+        return _yoy_fallback_note(used, _daily_span_years(daily), what=what)
+    return status_callout(
+        [html.Strong(f"{requested} could not fit this record. "),
+         f"The rate shown is from {used} instead."],
+        tone="warning", margin_bottom="14px")
+
+
+def _adv_single_layout(rd, fig, used, requested, df_part, fx, fallback_note,
+                       seg=None, view=None, full_fig=None):
+    """Advanced Step-3 result for ONE statistical method: summary card + trend
+    chart. `df_part` is the filtered frame the rate was fitted on (the whole
+    record or one segment); `view` / `seg` add the segment bullet and the
+    breakpoint marks."""
+    seg_view = bool(view) and view.get("key") != _SEG_FULL_KEY
+    if fig is not None:
+        if len(fig.data) > 0:
+            fig.data[0].name = "Daily-aggregated Power"
+            if hasattr(fig.data[0], "marker"):
+                fig.data[0].marker.update(size=8, opacity=0.58, color="#9fcaf1")
+        if len(fig.data) > 1:
+            fig.data[1].name = f"{used} trend"
+            if hasattr(fig.data[1], "line"):
+                fig.data[1].line.update(color="#0878c9", width=3)
+        if seg and (seg.get("segmented") or seg.get("potential")):
+            _seg_decorate_fig(fig, seg, view, full_fig)
+        _frame_trend_yaxis(fig)
+        fig.update_layout(
+            title=None,
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+            font=dict(family="Archivo, Arial, sans-serif", color=INK_SOFT, size=13),
+            margin=dict(l=64, r=28, t=20, b=86),
+            height=390,
+            legend=dict(
+                orientation="h", x=.5, xanchor="center", y=-.22, yanchor="top",
+                bgcolor="rgba(0,0,0,0)", font=dict(size=12, color=INK_SOFT),
+            ),
+            hovermode="x unified",
+        )
+        fig.update_xaxes(showgrid=True, gridcolor=BORDER, zeroline=False)
+        fig.update_yaxes(showgrid=True, gridcolor=BORDER, zeroline=False)
+
+    start_date, end_date = df_part.index.min(), df_part.index.max()
+    duration_years = (end_date - start_date).days / 365.25
+    rate_pct = rd / 100
+    fx = fx or {}
+    _d = lambda t: t.strftime('%Y-%m-%d') if hasattr(t, 'strftime') else t
+    facts = _summary_facts(
+        used, _effective_years(df_part.index), _d(start_date), _d(end_date),
+        duration_years, None if seg_view else fx.get("filter_steps"), len(df_part),
+        (fx.get("n_before") or len(df_part)) if not seg_view else 0,
+        downsized=bool(fx.get("downsize_factor")), requested=requested,
+        xf=None if seg_view else fx.get("xf_info"))
+    if seg_view:
+        # no per-segment "before filtering" count in Step 3: drop the Filter bullet
+        facts.children = list(facts.children[:2])
+    summary_block = html.Div(className="pvc-advanced-single-summary pvc-adv-compact", children=[
+        html.Div("Annual degradation rate", className="pvc-advanced-result-kicker"),
+        html.Div(className="pvc-advanced-single-rate", children=[
+            html.Span(f"{rate_pct * 100:.2f}", className="pvc-advanced-single-rate-value",
+                      style=_rate_value_style(f"{rate_pct * 100:.2f}",
+                                              min_px=34, pref_vw=3.2, max_px=44)),
+            html.Span("%/yr", className="pvc-advanced-single-rate-unit"),
+        ]),
+        *([html.Div(view["note"], className="pvc-seg-caution")]
+          if seg_view and view.get("note") else []),
+        facts,
+        _global_deg_strip(rate_pct * 100, height=175),
+    ])
+    # notes sit above the two-column grid (inside it they took a whole column)
+    return html.Div([
+        *([fallback_note] if fallback_note is not None else []),
+        html.Div(className="pvc-advanced-single-result slide-in-up", children=[
+            summary_block,
+            html.Div(className="pvc-advanced-result-chart-card", children=[
+                html.Div("Power trend", className="pvc-advanced-result-kicker"),
+                dcc.Graph(
+                    figure=fig, style={"height": "390px"},   # fixed: a hidden pane must not autosize
+                    config={"displayModeBar": False, "displaylogo": False, "responsive": True},
+                ),
+            ]),
+        ]),
+    ])
+
+
+def _adv_seg_wrap(full_layout, result_dict, seg, df_filtered, daily, build):
+    """Advanced Step 3 with a cut record: fit every segment and put the full
+    result and the segment results behind the switch.
+
+    build(d, part, s, v) -> (layout or None, {method: rate %/yr or None}) for
+    one segment (d = its daily series, part = its filtered rows, s = the
+    segment, v = its view dict with the caution note).
+    Returns (layout, result_dict); both unchanged when the record is whole."""
+    if not (seg or {}).get("segmented") or daily is None or not len(daily):
+        return full_layout, result_dict
+    panes, views, rates_txt, summary = [], [], {}, []
+    for s in seg["segments"]:
+        part = _segmod.slice_segment(df_filtered, s)
+        d = _seg_slice_daily(daily, s)
+        skip = _seg_skip_note(s)
+        v = {"key": s["key"], "label": s["label"], "seg_start": s["start"], "seg_end": s["end"],
+             "rate_pct": None, "note": skip or _seg_too_short(d), "skipped": bool(skip)}
+        layout, rates = None, {}
+        if v["note"] is None:
+            try:
+                layout, rates = build(d, part, s, v)
+            except Exception as e:
+                usage_log.note_error(e)
+                layout, rates = None, {}
+                v["note"] = "No rate could be fitted to this segment."
+        finite = [r for r in rates.values() if r is not None and np.isfinite(r)]
+        if finite:
+            v["rate_pct"] = float(np.mean(finite)) / 100
+        if layout is None:
+            layout = status_callout(
+                [html.Strong(f"{s['label']} ({s['start']} → {s['end']}): "
+                             f"{'not analysed' if skip else 'no rate'}. "),
+                 v["note"] or "No rate could be fitted to this segment."],
+                tone="warning", margin_bottom="0")
+        txt = ", ".join(f"{m} {r:+.2f}" if r is not None and np.isfinite(r) else f"{m} n/a"
+                        for m, r in rates.items()) or _seg_status_text(v)
+        rates_txt[s["key"]] = f"{s['start'][:7]} → {s['end'][:7]} · {txt}" + (" %/yr" if finite else "")
+        summary.append({"label": s["label"], "start": s["start"], "end": s["end"],
+                        **({"not_analysed": "shorter than one year"} if skip else {}),
+                        "rates": {m: (round(float(r), 4) if r is not None and np.isfinite(r) else None)
+                                  for m, r in rates.items()}})
+        views.append(v)
+        panes.append((s["key"], layout))
+    views.append({"key": _SEG_FULL_KEY, "label": "Full record"})
+    rates_txt[_SEG_FULL_KEY] = "All data, across the cuts"
+    panes.append((_SEG_FULL_KEY, full_layout))
+    active = _seg_default_view(views, seg)
+    layout = html.Div([
+        _seg_switch("adv", views, active, seg, rates=rates_txt),
+        *[html.Div(pane, id={"type": "adv-seg-pane", "key": key},
+                   style={} if key == active else {"display": "none"})
+          for key, pane in panes],
+    ])
+    out = dict(result_dict)
+    out["segments"] = summary
+    per = "; ".join(f"{x['label']} ({x['start']} to {x['end']}): "
+                    + (", ".join(f"{m} {r:+.2f}%/yr" if r is not None else f"{m} n/a"
+                                 for m, r in x["rates"].items())
+                       or ("not analysed, shorter than one year" if x.get("not_analysed") else "no rate"))
+                    for x in summary)
+    shown = next((v["label"] for v in views if v["key"] == active), "Full record")
+    out["trend_summary"] = (
+        f"{out.get('trend_summary') or ''}\n"
+        f"Segment check (Step 1): record split at {_seg_steps_text(seg)}. "
+        f"{_seg_why(seg)} Rates by segment: {per}. "
+        f"The figures above are for the full record. The result opens on {shown}.")
+    return layout, out
+
+
+@app.callback(
+    Output({"type": "adv-seg-btn", "key": ALL}, "className"),
+    Output({"type": "adv-seg-pane", "key": ALL}, "style"),
+    Input({"type": "adv-seg-btn", "key": ALL}, "n_clicks"),
+    State({"type": "adv-seg-btn", "key": ALL}, "id"),
+    State({"type": "adv-seg-pane", "key": ALL}, "id"),
+    prevent_initial_call=True,
+)
+def switch_advanced_segment(_clicks, button_ids, pane_ids):
+    """Advanced Step 3: show the segment (or the full record) picked on the switch."""
+    trigger = ctx.triggered_id
+    if not isinstance(trigger, dict) or not ctx.triggered or not ctx.triggered[0].get("value"):
+        return dash.no_update, dash.no_update
+    key = trigger.get("key")
+    return (["pvc-seg-btn is-active" if b.get("key") == key else "pvc-seg-btn"
+             for b in (button_ids or [])],
+            [{} if p.get("key") == key else {"display": "none"} for p in (pane_ids or [])])
+
+
+# =============================================================================
+# EXTRA FILTERS (Step 2): snow / frost days, low sun elevation, fault periods.
+#
+# Off unless switched on. Their values can be picked or typed in the Step 2
+# panel; "Extra filters" (top right) suggests them from the data with the fixed
+# rules (default) or the LLM, and Apply in auto mode does the same. Simple mode
+# uses the rules. Logic: page_supporting_files/extra_filters.py.
+# =============================================================================
+from dash import set_props as _set_props
+from page_supporting_files import extra_filters as _xfmod
+
+XF_TIMEOUT_S = 35
+_XF_KEYS = ("snow", "elevation", "faults")
+_XF_LABELS = {"snow": "Snow / frost days", "elevation": "Low sun elevation",
+              "faults": "Fault periods"}
+_XF_REASON_KEY = {"snow": "snow_or_frost", "elevation": "min_sun_elevation",
+                  "faults": "fault_periods"}
+
+
+def _xf_llm(messages):
+    resp, model = _llm_create(messages=messages, where="Extra-filter check",
+                              max_tokens=700, timeout=25)
+    return (resp.choices[0].message.content or ""), model
+
+
+def _xf_geo(path, irra):
+    """Irradiance at full resolution (before downsizing), for the latitude
+    estimate from the day length; None when not cached."""
+    try:
+        d = _session_cache_load(path) if path else None
+        return d[[irra]] if d is not None and irra in d.columns else None
+    except Exception:
+        return None
+
+
+def _xf_cols(df_f, mapped):
+    mapped = mapped or {}
+    irra, tmod = mapped.get("Irradiance"), mapped.get("Module temperature")
+    if df_f is None or not irra or irra not in df_f.columns or "norm" not in df_f.columns:
+        return None, None
+    return irra, (tmod if tmod and tmod in df_f.columns else None)
+
+
+def _xf_rule_reason(key, ev):
+    ev = ev or {}
+    if key == "snow":
+        sn = ev.get("snow") or {}
+        if not sn.get("available"):
+            return sn.get("note") or "No module temperature column, so no snow check."
+        n = sn.get("n", 0)
+        return (f"{n} cold day{'s' if n != 1 else ''} (module at or below 2 \u00b0C) with a low "
+                "performance ratio; on from 3.")
+    if key == "elevation":
+        e = ev.get("elevation") or {}
+        if not e.get("available"):
+            return e.get("note") or "The sun position could not be worked out."
+        b = {x["bin"]: x for x in (e.get("after_mandatory") or [])}.get("0-10")
+        if not b or b.get("median") is None:
+            return "Too few kept readings with the sun below 10\u00b0 to judge."
+        return (f"Kept readings with the sun below 10\u00b0: relative performance ratio "
+                f"{b['median']:.2f} on {b['n']:,} readings; acts below 0.92 with 100 or more.")
+    fc = ev.get("faults") or []
+    ex = sum(1 for w in fc if w.get("rule") == "exclude")
+    if not fc:
+        return "No outage or partial outage found."
+    return (f"{len(fc)} candidate period{'s' if len(fc) != 1 else ''}; {ex} recover within 90 "
+            "days. Drops that do not recover are kept.")
+
+
+def _xf_suggest(df_f, kept, mapped, lat=None, geo_path=None, method="rules"):
+    """{"values", "suggested_by", "reasons", "note"}; no "values" when the
+    record could not be checked. Never raises."""
+    irra, tmod = _xf_cols(df_f, mapped)
+    if irra is None:
+        return {"note": "No irradiance column: extra filters not checked"}
+    try:
+        lat = float(lat) if lat not in (None, "") else None
+    except (TypeError, ValueError):
+        lat = None
+    geo = _xf_geo(geo_path, irra)
+    kept = np.asarray(kept, bool)
+    try:
+        if method == "llm":
+            try:
+                vals, inf = _run_with_timeout(_xfmod.suggest, df_f, irra, tmod, kept, lat=lat,
+                                              llm=_xf_llm, geo=geo, timeout=XF_TIMEOUT_S)
+            except FutureTimeout:
+                vals, inf = _xfmod.suggest(df_f, irra, tmod, kept, lat=lat, llm=None, geo=geo)
+                inf["note"] = "LLM check timed out; fixed rules used"
+        else:
+            vals, inf = _xfmod.suggest(df_f, irra, tmod, kept, lat=lat, llm=None, geo=geo)
+    except Exception as e:
+        usage_log.note_error(e)
+        return {"note": f"Extra-filter check failed ({type(e).__name__})"}
+    if vals is None:
+        return {"note": inf.get("note")}
+    ev = inf.get("evidence") or {}
+    llm_r = inf.get("reasons") or {}
+    reasons = {k: (_cap(llm_r[_XF_REASON_KEY[k]]) if llm_r.get(_XF_REASON_KEY[k])
+                   else _xf_rule_reason(k, ev)) for k in _XF_KEYS}
+    return {"values": vals, "suggested_by": inf.get("suggested_by"), "reasons": reasons,
+            "note": inf.get("note"), "caution": inf.get("caution")}
+
+
+def _xf_apply(df_f, kept, mapped, vals, lat=None, geo_path=None):
+    """(info, masks, kept_after) for the given values; never raises and never
+    removes every remaining reading."""
+    kept = np.asarray(kept, bool)
+    irra, tmod = _xf_cols(df_f, mapped)
+    if irra is None:
+        return {"checked": False, "note": "No irradiance column: extra filters not applied"}, {}, kept
+    if not any((vals or {}).get(k, {}).get("enabled") for k in _XF_KEYS):
+        return {"checked": True, "values": vals, "removed": {}, "notes": []}, {}, kept
+    try:
+        lat = float(lat) if lat not in (None, "") else None
+    except (TypeError, ValueError):
+        lat = None
+    try:
+        info, masks, after = _xfmod.apply_values(df_f, irra, tmod, kept, vals, lat=lat,
+                                                 geo=_xf_geo(geo_path, irra))
+    except Exception as e:
+        usage_log.note_error(e)
+        return {"checked": False, "note": f"Extra filters failed ({type(e).__name__})"}, {}, kept
+    if kept.sum() and not np.asarray(after, bool).sum():
+        info.update(skipped=True, note="The extra filters would remove every remaining reading, "
+                                       "so they were skipped")
+        return info, {}, kept
+    return info, masks, np.asarray(after, bool)
+
+
+def _xf_run(df_f, kept, mapped, lat=None, geo_path=None):
+    """Simple mode: values suggested by the fixed rules, then applied."""
+    sug = _xf_suggest(df_f, kept, mapped, lat=lat, geo_path=geo_path, method="rules")
+    if not sug.get("values"):
+        return {"checked": False, "note": sug.get("note")}, {}, np.asarray(kept, bool)
+    info, masks, after = _xf_apply(df_f, kept, mapped, sug["values"], lat=lat, geo_path=geo_path)
+    if info.get("checked"):
+        info["suggested"] = {k: sug.get(k) for k in ("suggested_by", "reasons", "note")}
+    return info, masks, after
+
+
+def _xf_values_from_form(cb_snow, cb_el, cb_f, rel, tmod, deg, periods):
+    vals = _xfmod.default_values()
+    vals["snow"].update(enabled=bool(cb_snow), rel=_xfmod._num_or(rel, _xfmod.SNOW_REL),
+                        tmod=_xfmod._num_or(tmod, _xfmod.SNOW_TMOD))
+    vals["elevation"].update(enabled=bool(cb_el), deg=_xfmod._num_or(deg, None))
+    per, bad = _xfmod.parse_periods(periods)
+    vals["faults"].update(enabled=bool(cb_f), periods=per)
+    return vals, bad
+
+
+def _xf_form_from_values(vals):
+    v = vals or _xfmod.default_values()
+    return {"xf-cb-snow": bool(v["snow"]["enabled"]), "xf-cb-elevation": bool(v["elevation"]["enabled"]),
+            "xf-cb-faults": bool(v["faults"]["enabled"]),
+            "xf-snow-rel": v["snow"]["rel"], "xf-snow-tmod": v["snow"]["tmod"],
+            "xf-elev-deg": v["elevation"]["deg"],
+            "xf-fault-periods": _xfmod.format_periods(v["faults"]["periods"])}
+
+
+def _xf_on(key, vals):
+    v = (vals or {}).get(key) or {}
+    return bool(v.get("enabled")) and (key != "faults" or bool(v.get("periods")))
+
+
+def _xf_choice(key, vals):
+    """The setting in a few words, starting with a capital."""
+    if not _xf_on(key, vals):
+        return "Off"
+    v = vals[key]
+    if key == "snow":
+        return f"On (below {v['rel']:g} \u00d7 median, module \u2264 {v['tmod']:g} \u00b0C)"
+    if key == "elevation":
+        return f"Sun below {v['deg']:g}\u00b0 dropped"
+    n = len(v["periods"])
+    return f"{n} period{'s' if n != 1 else ''} excluded"
+
+
+def _xf_short(key, vals):
+    if key == "snow":
+        return "Snow days"
+    if key == "elevation":
+        return f"Sun < {vals['elevation']['deg']:g}\u00b0"
+    n = len(vals["faults"]["periods"])
+    return f"{n} fault period{'s' if n != 1 else ''}"
+
+
+def _xf_done(key, info):
+    vals, rem = info.get("values") or {}, info.get("removed") or {}
+    if not _xf_on(key, vals):
+        return "Off"
+    n = int(rem.get(key, 0))
+    if not n:
+        return f"{_xf_choice(key, vals)}; nothing left to remove after the basic filters"
+    return f"{_xf_choice(key, vals)}, \u2212{n:,} readings"
+
+
+def _xf_stat_lines(info):
+    return ([f"{_XF_LABELS[k]}: {_xf_done(k, info)}" for k in _XF_KEYS if _xf_on(k, info.get("values"))]
+            + [_cap(n) for n in info.get("notes") or []])
+
+
+def _xf_steps(info, kept0, secs):
+    """Filter-step rows (Simple result card, run details)."""
+    vals, rem = info.get("values") or {}, info.get("removed") or {}
+    kept, out = int(kept0), []
+    for i, k in enumerate(_XF_KEYS):
+        r = int(rem.get(k, 0))
+        kept -= r
+        out.append({"label": _XF_LABELS[k], "kept": kept, "removed": r,
+                    "secs": float(secs) if i == 0 else 0.0, "group": "extra",
+                    "detail": _xf_choice(k, vals)})
+    return out
+
+
+def _xf_store(info):
+    if not info:
+        return None
+    return {k: info.get(k) for k in ("checked", "skipped", "note", "values", "removed", "notes",
+                                     "suggested")}
+
+
+def _xf_export(info):
+    """What the code export replays: the applied values as fixed decisions."""
+    if not info or not info.get("checked") or info.get("skipped"):
+        return None
+    vals, out = info.get("values") or {}, {}
+    if _xf_on("snow", vals) and info.get("snow_days"):
+        out["snow_days"] = list(info["snow_days"])
+    if _xf_on("elevation", vals) and info.get("latitude") is not None:
+        out["min_sun_elevation"] = float(vals["elevation"]["deg"])
+        out["latitude"] = info["latitude"]
+        out["solar_noon_h"] = info["solar_noon_h"]
+    if _xf_on("faults", vals):
+        out["fault_periods"] = [list(w) for w in vals["faults"]["periods"]]
+    return out or None
+
+
+def _xf_fact(xf, advanced_link=False):
+    """The result card's "Extra filters" bullet, or None."""
+    if not xf or not xf.get("checked") or xf.get("skipped"):
+        return None
+    vals = xf.get("values") or {}
+    on = [_xf_short(k, vals) for k in _XF_KEYS if _xf_on(k, vals)]
+    reasons = ((xf.get("suggested") or {}).get("reasons")) or {}
+    rows = []
+    for k in _XF_KEYS:
+        rows.append(html.Div([html.B(_XF_LABELS[k] + " "), _xf_done(k, xf)]))
+        if reasons.get(k):
+            rows.append(html.Div(reasons[k], className="pvc-fact-tip-note"))
+    for n in xf.get("notes") or []:
+        rows.append(html.Div(_cap(n), className="pvc-fact-tip-note"))
+    rows.append(html.Div("Removed readings are counted among those the basic filters kept.",
+                         className="pvc-fact-tip-note"))
+    if advanced_link:
+        rows.append(html.Div("Change the extra filters in Advanced mode, Step 2 \u2192",
+                             className="pvc-fact-tip-link",
+                             **{"data-pvc-click": "simple-result-advanced"}))
+    return _fact_row("Extra filters", " \u00b7 ".join(on) if on else "None", rows)
+
+
+# ---- "Estimate values": the extra filters' part ------------------------------
+def _xf_estimate_form(states, method):
+    """({form id: value}, message) for the extra filters, from the record the
+    basic filters (with `states`' thresholds) keep; form None when not checked."""
+    cap = {}
+    try:
+        _run_filter_impl(1, None, *([0] * _N_EXAMPLES + list(states) + [[]]),
+                         _autofill={}, _capture=cap)
+    except Exception as e:
+        usage_log.note_error(e)
+    if "df" not in cap:
+        return None, [("Extra filters not checked", "the basic filters left no data to judge")]
+    sug = _xf_suggest(cap["df"], cap["kept"], states[1], lat=cap.get("lat"),
+                      geo_path=(states[16] or {}).get("orig_path"), method=method)
+    if not sug.get("values"):
+        return None, [("Extra filters not checked", sug.get("note") or "the check could not run")]
+    return _xf_form_from_values(sug["values"]), _xf_note_rows(sug)
+
+
+def _xf_note_rows(sug):
+    """[(bold text, grey basis)] lines of the estimate note for the extra filters."""
+    vals = (sug or {}).get("values")
+    if not vals:
+        return [("Extra filters not checked", (sug or {}).get("note") or "")]
+    by = "LLM" if str(sug.get("suggested_by") or "").startswith("llm:") else "rules"
+    reasons = sug.get("reasons") or {}
+    val = {"snow": lambda v: "on" if _xf_on("snow", v) else "off",
+           "elevation": lambda v: f"{v['elevation']['deg']:g}\u00b0" if _xf_on("elevation", v) else "off",
+           "faults": lambda v: (f"{len(v['faults']['periods'])} period"
+                                + ("s" if len(v['faults']['periods']) != 1 else "")) if _xf_on("faults", v) else "none"}
+    return [(f"{_XF_LABELS[k]} = {val[k](vals)}", f"{reasons.get(k) or ''} ({by})".strip())
+            for k in _XF_KEYS]
+
+
+_XF_BAND = {"snow": ("Snow / frost days", "rgba(139,92,246,0.16)", "rgba(139,92,246,0.55)"),
+            "faults": ("Fault periods", "rgba(244,63,94,0.13)", "rgba(244,63,94,0.5)")}
+
+
+def _xf_runs(days):
+    """Consecutive dates -> [(first, last)], so a long snow spell is one band."""
+    d = sorted(pd.to_datetime(list(days)))
+    out = []
+    for x in d:
+        if out and (x - out[-1][1]).days <= 1:
+            out[-1][1] = x
+        else:
+            out.append([x, x])
+    return out
+
+
+def _xf_bands(fig, info, removed_by, n_total):
+    """Snow / frost days and fault periods as vertical bands on the Step 2 power
+    chart, with a legend key each (share of all points they removed)."""
+    if not info or not info.get("checked") or info.get("skipped"):
+        return
+    vals = info.get("values") or {}
+    spans = {"snow": [], "faults": []}
+    if _xf_on("snow", vals):
+        spans["snow"] = _xf_runs(info.get("snow_days") or [])
+    if _xf_on("faults", vals):
+        spans["faults"] = [[pd.Timestamp(a), pd.Timestamp(z)] for a, z in vals["faults"]["periods"]]
+    for key, runs in spans.items():
+        if not runs:
+            continue
+        name, fill, line = _XF_BAND[key]
+        for a, z in runs:
+            fig.add_vrect(x0=a, x1=z + pd.Timedelta(days=1), fillcolor=fill, line_width=0, layer="below")
+        n = int(np.asarray(removed_by.get("xf-" + key, [])).sum()) if ("xf-" + key) in removed_by else 0
+        pct = (n / n_total * 100) if n_total else 0
+        txt = "0%" if not n else "<0.1%" if pct < 0.1 else f"{pct:.1f}%"
+        fig.add_trace(go.Scatter(x=[None], y=[None], mode="markers", hoverinfo="skip",
+                                 marker=dict(symbol="square", size=12, color=fill,
+                                             line=dict(color=line, width=1)),
+                                 name=f"{name} ({txt})", showlegend=True))

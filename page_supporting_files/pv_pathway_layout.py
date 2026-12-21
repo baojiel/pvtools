@@ -6,9 +6,9 @@ from dash_model_viewer import DashModelViewer
 # ─────────────────────────────────────────────────────────────────────────────
 # SHARED CONSTANTS  (also imported by pv_pathway_callbacks)
 # ─────────────────────────────────────────────────────────────────────────────
-allc = ['#8A257F', '#D476EC', '#3BB1FF', '#1E51BB']
+allc = ['#6D2E6B', '#A65DA3', '#4A8FD4', '#1F3F8C']
 
-FAULT_BUTTONS = ['PID', 'Crack', 'Hot spot', 'Delamination']
+FAULT_BUTTONS = ['PID', 'Hot spot', 'Delamination', 'Crack']
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -130,7 +130,67 @@ def create_stylesheet(attr_key="category", perf_value="performance_impact"):
                 'target-arrow-color': '#94a3b8',
             }
         },
+        # v3 per-paper graphs: evidence letter on the edge, feedback / cascade arcs in orange
+        {
+            'selector': 'edge[evidence]',
+            'style': {
+                'label': 'data(evidence)', 'font-size': 14, 'font-weight': 700, 'color': '#334155',
+                'text-background-color': '#ffffff', 'text-background-opacity': 1, 'text-background-shape': 'roundrectangle',
+                'text-background-padding': '2px', 'text-border-color': '#94a3b8', 'text-border-width': 1, 'text-border-opacity': 1,
+            }
+        },
+        {
+            'selector': 'edge.feedback',
+            'style': {'curve-style': 'unbundled-bezier', 'control-point-distances': [60], 'line-style': 'dashed',
+                      'line-color': '#d0542a', 'target-arrow-color': '#d0542a'}
+        },
+        # v3 per-paper nodes carry their own height (data.h) so long labels are never clipped
+        {'selector': 'node[h]', 'style': {'height': 'data(h)', 'width': 'data(w)', 'text-max-width': 'data(tw)',
+                                          'font-size': '18px', 'line-height': 1.25}},
+        {'selector': 'node[h].mouseover', 'style': {'height': 'data(h)', 'width': 'data(w)', 'font-size': '18px'}},
+        {'selector': 'node[h]:selected', 'style': {'height': 'data(h)', 'width': 'data(w)'}},
     ]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# LINK LEGEND (per-paper v3 graphs): what the letter on each arrow means
+# ─────────────────────────────────────────────────────────────────────────────
+EVIDENCE_LEGEND = [
+    ("D", "Demonstrated", "The study varies the cause and measures the effect directly"),
+    ("O", "Observed", "Effect measured in this study; the link is explained, not isolated"),
+    ("E", "Established", "Taken from earlier work or textbook mechanism; not tested here"),
+    ("I", "Inferred", "Authors hypothesise the link (may / likely) without measuring it"),
+    ("S", "Simulated", "From the paper's own model or simulation"),
+]
+
+
+def create_link_legend(vertical=False):
+    def badge(t):
+        return html.Span(t, style={
+            "display": "inline-block", "minWidth": "18px", "textAlign": "center",
+            "fontSize": "11px", "fontWeight": "700", "color": "#334155", "background": "#fff",
+            "border": "1px solid #94a3b8", "borderRadius": "4px", "padding": "0 4px", "marginRight": "5px"})
+
+    def item(child, label, tip):
+        return html.Div([child, html.Span(label, style={"fontSize": "13px", "color": "#6b7280"})],
+                        title=tip, style={"display": "flex", "alignItems": "center", "marginRight": "0" if vertical else "16px",
+                                          "marginBottom": "4px", "cursor": "help"})
+
+    dashed = html.Span(style={"display": "inline-block", "width": "26px", "borderTop": "2px dashed #d0542a",
+                              "marginRight": "6px"})
+    return html.Div(
+        [html.Div("Link basis:", style={"fontSize": "13px", "fontWeight": "600", "color": "#4b5563",
+                                        "marginRight": "10px", "marginBottom": "4px",
+                                        **({"flexBasis": "100%"} if vertical else {})})]   # title on its own line
+        + [item(badge(c), name, tip) for c, name, tip in EVIDENCE_LEGEND]
+        + [item(badge("*"), "No mechanism stated",
+                "The paper links the stress straight to the failure / loss without naming a mechanism"),
+           item(dashed, "Feedback / cascade",
+                "A failure creates a new stress or mechanism, or its heat accelerates another process")],
+        style=({"display": "flex", "flexWrap": "wrap", "columnGap": "18px", "rowGap": "2px", "alignItems": "center",
+                "position": "absolute", "left": "12px", "right": "12px", "bottom": "8px", "zIndex": 10,
+                "padding": "0", "pointerEvents": "auto"} if vertical else
+               {"display": "flex", "flexWrap": "wrap", "alignItems": "center", "marginBottom": "8px"}))
 
 
 def create_stylesheet_common():
@@ -353,11 +413,24 @@ def create_map_section():
     return html.Div([
         dcc.Graph(
             id="map",
+            clear_on_unhover=True,   # hides the hover card when the pointer leaves a point
             style={"height": "700px", "width": "100%"},
             config={
                 "displayModeBar": False,
                 "scrollZoom": True,
             }
+        ),
+        # rich hover card for map points (filled by show_map_tooltip callback)
+        dcc.Tooltip(
+            id="map-tooltip",
+            direction="right",
+            loading_text="",
+            background_color="rgba(255,255,255,0.97)",
+            border_color="rgba(15,23,42,0.08)",
+            className="pathway-map-tooltip",
+            style={"padding": "0", "borderRadius": "14px",
+                   "boxShadow": "0 12px 32px rgba(15,23,42,0.18)",
+                   "zIndex": 2000, "pointerEvents": "none"},
         ),
         dbc.Container(
             html.Div([
@@ -599,9 +672,8 @@ def create_pathway_modal():
                         html.Span(label, style={"fontSize": "14px", "color": "#6b7280"})
                     ], style={"display": "flex", "alignItems": "center", "marginRight": "18px"})
                     for i, label in enumerate(["Stressor", "Mechanism", "Failure", "Performance Impact"])],
-                    style={"display": "flex", "flexWrap": "wrap", "marginBottom": "10px"}
+                    style={"display": "flex", "flexWrap": "wrap", "marginBottom": "8px"}
                 ),
-
                 html.Hr(style={"margin": "0 0 12px 0", "borderColor": "#f0f0f0"}),
 
                 # ── graph + detail: side by side on wide, stacked on narrow ──
@@ -612,16 +684,17 @@ def create_pathway_modal():
                         cyto.Cytoscape(
                             id='graph',
                             layout={'name': 'preset'},
-                            style={'width': '100%', 'height': '100%'},
+                            style={'width': '100%', 'height': 'calc(100% - 70px)'},   # bottom strip holds the link legend (title + one row)
                             elements=[],
                             stylesheet=create_stylesheet(
                                 attr_key="category",
                                 perf_value="performance_impact"
                             ),
                             minZoom=0.3,
-                            maxZoom=2.0,
+                            maxZoom=1.4,          # short chains do not blow up to giant nodes
                             autoungrabify=True,   # nodes can't be dragged by the user
                         ),
+                        create_link_legend(vertical=True),   # bottom-left inside the graph box
                         html.Div(
                             id="pathway-buttons",
                             style={
@@ -688,6 +761,12 @@ def create_graph_container():
     ], style=_CONTAINER_STYLE)
 
 
+def _freq_body():
+    # local import: pv_pathway_freq imports constants from this module
+    from page_supporting_files.pv_pathway_freq import create_freq_section
+    return create_freq_section()
+
+
 def create_common_pathway_container():
     return html.Div([
 
@@ -705,10 +784,18 @@ def create_common_pathway_container():
             }
         ),
 
-        dbc.Row([
-            dbc.Col(create_common_pathway_section(), xs=12, md=8),
-            dbc.Col(create_common_pathway_wiki(),    xs=12, md=4),
-        ], className="g-3 align-items-start")
+        # literature-frequency view (Sankey / ranking) replaces the hand-built wiki graph
+        _freq_body(),
+
+        # legacy hand-built wiki graph: kept hidden so its existing callbacks
+        # (fault-button styling, hover/wiki panel) still find their components
+        html.Div(
+            dbc.Row([
+                dbc.Col(create_common_pathway_section(), xs=12, md=8),
+                dbc.Col(create_common_pathway_wiki(),    xs=12, md=4),
+            ], className="g-3 align-items-start"),
+            style={"display": "none"},
+        ),
     ], style=_CONTAINER_STYLE)
 
 
@@ -917,16 +1004,36 @@ def create_filter_section():
             dropdown_block(
                 "Filter by Major Degradation Types",
                 "mechanism-filter",
-                [{"label": x, "value": x.lower()}
-                 for x in ["Moisture ingress", "Crack", "Corrosion", "Delamination",
-                            "UV degradation", "Hot spot", "PID", "Solder fatigue",
-                            "Discoloration", "Soiling", "Shading", "LID",
-                            "Bypass diode failure", "Glass breakage", "LeTID"]]
-                + [{"label": "Other", "value": "other"}],
-                ["moisture ingress", "crack", "corrosion", "delamination",
-                 "uv degradation", "hot spot", "pid", "solder fatigue",
-                 "discoloration", "soiling", "shading", "lid",
-                 "bypass diode failure", "glass breakage", "letid", "other"],
+                # 2026-11-16: only recognised degradation modes (IEA PVPS T13, Jordan 2017, PVEL), grouped by technology
+                [
+                    {"label": "── Module / c-Si ──", "value": "_grp_module", "disabled": True},
+                    {"label": "Crack", "value": "crack"},
+                    {"label": "Corrosion", "value": "corrosion"},
+                    {"label": "Delamination", "value": "delamination"},
+                    {"label": "Solder fatigue", "value": "solder fatigue"},
+                    {"label": "Discoloration", "value": "discoloration"},
+                    {"label": "Hot spot", "value": "hot spot"},
+                    {"label": "Backsheet degradation", "value": "backsheet degradation"},
+                    {"label": "Snail trails", "value": "snail trails"},
+                    {"label": "Glass breakage", "value": "glass breakage"},
+                    {"label": "Bypass diode failure", "value": "bypass diode failure"},
+                    {"label": "Junction box / connector failure", "value": "junction box / connector failure"},
+                    {"label": "PID", "value": "pid"},
+                    {"label": "LID", "value": "lid"},
+                    {"label": "LeTID", "value": "letid"},
+                    {"label": "UVID", "value": "uvid"},
+                    {"label": "── Thin film ──", "value": "_grp_thin", "disabled": True},
+                    {"label": "TCO degradation", "value": "tco degradation"},
+                    {"label": "Shunting", "value": "shunting"},
+                    {"label": "── Perovskite / organic ──", "value": "_grp_perovskite", "disabled": True},
+                    {"label": "Perovskite absorber degradation", "value": "perovskite absorber degradation"},
+                    {"label": "Interface / transport-layer degradation", "value": "interface / transport-layer degradation"},
+                    {"label": "Organic absorber degradation", "value": "organic absorber degradation"},
+                    {"label": "── Operating factors ──", "value": "_grp_operating", "disabled": True},
+                    {"label": "Soiling", "value": "soiling"},
+                    {"label": "Shading", "value": "shading"},
+                    {"label": "Other", "value": "other"}],
+                ["crack", "corrosion", "delamination", "solder fatigue", "discoloration", "hot spot", "backsheet degradation", "snail trails", "glass breakage", "bypass diode failure", "junction box / connector failure", "pid", "lid", "letid", "uvid", "tco degradation", "shunting", "perovskite absorber degradation", "interface / transport-layer degradation", "organic absorber degradation", "soiling", "shading", "other"],
             ),
         ], style={"display": "flex", "gap": "20px", "flexWrap": "wrap"})
     ], style={

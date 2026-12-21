@@ -18,6 +18,9 @@ html, body { background: #ffffff !important; }
 }
 .pvcopilot-root, .pvcopilot-root * { font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; }
 .pvcopilot-root [style*="monospace"], .pvcopilot-root pre, .pvcopilot-root code { font-family: 'JetBrains Mono', ui-monospace, monospace; }
+/* function names in blue (overrides the Bootstrap pink default for <code>) */
+.pvcopilot-root code { color: #1d4ed8; background: #eff6ff; border-radius: 5px; padding: 1px 5px; }
+.pvcopilot-root pre code { color: inherit; background: none; padding: 0; }
 
 /* Soft blue/yellow atmospheric light over the page gradient. */
 .pvcopilot-root::before { content:""; position:absolute; top:0; right:0; bottom:auto; left:0;
@@ -2425,3 +2428,325 @@ html, body { background: #ffffff !important; }
 .pvc-dot:nth-child(3) { animation-delay: 0.4s; }
 @keyframes pvcDotBlink { 0%, 80%, 100% { opacity: 0.15; } 40% { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .pvc-dot { animation: none; opacity: 1; } }
+
+/* Note / Offline pills under the landing intro (pages/pvcopilot.py) */
+.pvcopilot-root .pvc-pills { display: flex; gap: 8px; flex-wrap: wrap; }
+.pvcopilot-root .pvc-pill-wrap { position: relative; outline: none; }
+.pvcopilot-root .pvc-pill {
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none;
+  padding: 4px 12px; border-radius: 999px; font-size: 13px; font-weight: 600;
+  color: #1d4ed8; background: rgba(239, 246, 255, .9); border: 1px solid #bfdbfe;
+  transition: background .15s, box-shadow .15s;
+}
+.pvcopilot-root .pvc-pill-wrap:hover .pvc-pill,
+.pvcopilot-root .pvc-pill-wrap:focus-within .pvc-pill {
+  background: #dbeafe; box-shadow: 0 4px 12px rgba(37, 99, 235, .15);
+}
+.pvcopilot-root .pvc-pop {
+  position: absolute; z-index: 30; top: calc(100% + 8px); left: 0;
+  width: max-content; max-width: min(380px, 86vw);
+  padding: 12px 14px; border-radius: 14px; background: #fff;
+  border: 1px solid #dbe4f3; box-shadow: 0 14px 34px rgba(15, 30, 70, .16);
+  font-size: 13.5px; line-height: 1.5; color: #334155;
+  opacity: 0; visibility: hidden; transform: translateY(-4px);
+  transition: opacity .15s, transform .15s, visibility .15s;
+}
+/* invisible bridge so the pointer can move from pill to popover */
+.pvcopilot-root .pvc-pop::before { content: ""; position: absolute; left: 0; right: 0; top: -10px; height: 10px; }
+.pvcopilot-root .pvc-pill-wrap:hover .pvc-pop,
+.pvcopilot-root .pvc-pill-wrap:focus-within .pvc-pop {
+  opacity: 1; visibility: visible; transform: none;
+}
+.pvcopilot-root .pvc-pop a { color: #1d4ed8; font-weight: 600; }
+.pvcopilot-root .pvc-pop-code {
+  display: block; margin-top: 8px; padding: 5px 9px; border-radius: 7px;
+  background: #0f172a; color: #e2e8f0; font-size: 12.5px; width: fit-content;
+}
+.pvcopilot-root .pvc-pop-links { display: flex; gap: 14px; margin-top: 10px; }
+.pvcopilot-root .pvc-pop-links a { text-decoration: none; }
+.pvcopilot-root .pvc-pop-links a:hover { text-decoration: underline; }
+.pvcopilot-root .pvc-pop-list { margin: 10px 0 0; padding-left: 18px; color: #475569; }
+.pvcopilot-root .pvc-pop-list li { margin-bottom: 2px; }
+.pvcopilot-root .pvc-pop-list code { font-size: 12px; color: #1d4ed8; background: #eff6ff;
+                                     padding: 1px 5px; border-radius: 4px; }
+
+/* Quiet "Run log" link at the bottom of the Analyze card */
+.pvc-runlog-link { transition: opacity .15s ease, color .15s ease; }
+.pvc-runlog-link:hover { opacity: 0.95 !important; color: #2f6bf0 !important; }
+
+/* AI-model menu: a quiet text label at the top-right of the Simple card and of
+   Advanced Step 1; opens a small list with a check mark on the chosen model. */
+.pvcopilot-root .pvc-simple-start,
+.pvcopilot-root .pvc-advanced-stage-data { position: relative; }
+.pvcopilot-root .pvc-llm-menu {
+  position: absolute; top: 12px; right: 14px; z-index: 20; text-align: left;
+}
+.pvcopilot-root .pvc-llm-summary {
+  list-style: none; cursor: pointer; user-select: none;
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 9px; border-radius: 999px;
+  font-size: 11px; font-weight: 600; color: #64748b;
+  opacity: .5; transition: opacity .15s ease, background .15s ease;
+}
+.pvcopilot-root .pvc-llm-summary::-webkit-details-marker { display: none; }
+.pvcopilot-root .pvc-llm-summary::marker { content: ""; }
+.pvcopilot-root .pvc-llm-menu:hover .pvc-llm-summary,
+.pvcopilot-root .pvc-llm-menu[open] .pvc-llm-summary {
+  opacity: 1; background: rgba(255,255,255,.6);
+}
+.pvcopilot-root .pvc-llm-toggle-label {
+  font-size: 9.5px; font-weight: 800; letter-spacing: .08em; color: #94a3b8;
+}
+.pvcopilot-root .pvc-llm-caret { font-size: 9px; color: #94a3b8; }
+.pvcopilot-root .pvc-llm-list {
+  position: absolute; right: 0; top: calc(100% + 4px); min-width: 168px;
+  padding: 4px; border-radius: 12px;
+  background: rgba(255,255,255,.96);
+  box-shadow: 0 10px 30px rgba(30,58,120,.16), 0 1px 3px rgba(30,58,120,.08);
+  backdrop-filter: blur(12px);
+}
+.pvcopilot-root .pvc-llm-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 14px;
+  width: 100%; border: none; background: transparent; cursor: pointer;
+  padding: 6px 10px; border-radius: 8px; text-align: left;
+  font-size: 12px; font-weight: 600; color: #334155;
+}
+.pvcopilot-root .pvc-llm-item:hover { background: rgba(79,139,255,.08); }
+.pvcopilot-root .pvc-llm-check { color: #2f6bf0; font-weight: 800; visibility: hidden; }
+.pvcopilot-root .pvc-llm-item.is-on { color: #2f6bf0; }
+.pvcopilot-root .pvc-llm-item.is-on .pvc-llm-check { visibility: visible; }
+@media (max-width: 640px) {
+  .pvcopilot-root .pvc-llm-menu { position: static; display: flex; justify-content: flex-end; margin: 0 0 8px; }
+}
+
+/* Power only (no irradiance, Solar Data Tools): Step 2 shows only the
+   "filters skipped" note and Next step; Step 3 only the note and Calculate. */
+.pvcopilot-root #advanced-filter-body.is-power-only .pvc-step-config-item,
+.pvcopilot-root #advanced-filter-body.is-power-only .pvc-step-fold-summary,
+.pvcopilot-root #advanced-calc-body.is-power-only .pvc-sdt-hide { display:none !important; }
+
+/* ---- Level-shift segments: the switch above the result cards ---------------
+   (Simple result card and Advanced Step 3; see DATA CORRECTION in pvcopilot.py) */
+.pvcopilot-root .pvc-seg-bar { margin:0 0 14px; }
+.pvcopilot-root .pvc-seg-lead { margin:0 2px 10px; font-size:13px; line-height:1.5; color:#455576; }
+.pvcopilot-root .pvc-seg-lead-title { font-weight:800; color:#1c2540; }
+.pvcopilot-root .pvc-seg-why { position:relative; display:inline-block; }
+.pvcopilot-root .pvc-seg-why-btn { cursor:help; color:#2164bd; font-weight:700; border-bottom:1px dotted #8aa3cf; }
+.pvcopilot-root .pvc-seg-why-tip {
+  display:none; position:absolute; z-index:40; left:0; top:calc(100% + 4px);
+  width:min(440px,80vw); padding:10px 12px; border-radius:12px;
+  background:#1f2937; color:#e5e7eb; font-size:12px; font-weight:500; line-height:1.5;
+  box-shadow:0 10px 28px rgba(15,23,42,.25);
+}
+.pvcopilot-root .pvc-seg-why-tip > div + div { margin-top:4px; }
+.pvcopilot-root .pvc-seg-why-tip b { color:#fff; font-weight:700; }
+.pvcopilot-root .pvc-seg-why:hover .pvc-seg-why-tip { display:block; }
+.pvcopilot-root .pvc-seg-why-tip .pvc-fact-tip-link { margin-top:8px; color:#93c5fd; cursor:pointer; font-weight:700; }
+.pvcopilot-root .pvc-seg-adv-link { margin-left:12px; color:#2164bd; font-weight:700; cursor:pointer; white-space:nowrap; }
+.pvcopilot-root .pvc-seg-adv-link:hover { text-decoration:underline; }
+/* equal-width blocks: a grid of equal columns, wrapping as needed */
+.pvcopilot-root .pvc-seg-switch { display:grid; grid-template-columns:repeat(auto-fit,minmax(210px,1fr)); gap:8px; }
+.pvcopilot-root .pvc-seg-btn {
+  display:flex;
+  min-width:0;
+  min-height:52px;
+  flex-direction:column;
+  justify-content:center;
+  padding:7px 14px;
+  border:1px solid rgba(139,157,192,.32);
+  border-radius:14px;
+  background:rgba(255,255,255,.52);
+  color:#455576;
+  cursor:pointer;
+  text-align:left;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.72);
+  transition:border-color .16s ease,background .16s ease,box-shadow .16s ease;
+}
+.pvcopilot-root .pvc-seg-btn:hover { border-color:rgba(33,100,189,.42); background:rgba(255,255,255,.76); }
+.pvcopilot-root .pvc-seg-btn.is-active {
+  border-color:#2164bd;
+  background:#2164bd;
+  color:#fff;
+  box-shadow:0 10px 24px rgba(33,100,189,.24);
+}
+.pvcopilot-root .pvc-seg-btn-name { font-size:14px; font-weight:800; line-height:1.15; }
+.pvcopilot-root .pvc-seg-btn-sub { margin-top:2px; font-size:11px; font-weight:600; line-height:1.25; font-variant-numeric:tabular-nums; }
+.pvcopilot-root .pvc-seg-btn:not(.is-active) .pvc-seg-btn-sub { color:#697896; }
+.pvcopilot-root .pvc-seg-btn:not(.is-active):has(.pvc-seg-skip) { opacity:.55; border-style:dashed; }
+.pvcopilot-root .pvc-seg-caution { margin:2px 0 8px; font-size:12px; line-height:1.4; color:#8a5a00; }
+.pvcopilot-root .pvc-seg-step1-ok { margin-top:18px; font-size:13px; line-height:1.5; color:#5a6784; }
+@media (max-width:640px) {
+  .pvcopilot-root .pvc-seg-switch { grid-template-columns:minmax(0,1fr); }
+}
+
+/* ---- Step 1 data-correction card (Advanced) ---- */
+.pvcopilot-root #advanced-data-body .pvc-seg-card { width:100%; align-self:stretch; }
+.pvcopilot-root .pvc-seg-card {
+  box-sizing:border-box; width:100%; margin-top:16px; padding:18px 20px; border-radius:16px;
+  background:linear-gradient(125deg,rgba(210,234,255,.38) 0%,rgba(214,229,255,.32) 100%);
+  border:1px solid rgba(255,255,255,.8);
+}
+.pvcopilot-root .pvc-seg-card-top { display:flex; align-items:center; gap:10px; margin-bottom:8px; }
+.pvcopilot-root .pvc-seg-card-title { font-size:13px; color:#5a6784; text-transform:uppercase; letter-spacing:.1em; font-weight:600; }
+.pvcopilot-root .pvc-seg-state { font-size:11.5px; font-weight:700; padding:2px 10px; border-radius:999px; background:#e3ecff; color:#1f52d6; }
+.pvcopilot-root .pvc-seg-state.is-pending { background:#fff; color:#1f52d6; box-shadow:inset 0 0 0 1px #8fb4f6; }
+.pvcopilot-root .pvc-seg-card .pvc-seg-switch { margin:4px 0 10px; }
+.pvcopilot-root .pvc-seg-graph-wrap { background:#fff; border-radius:16px; border:1px solid rgba(139,157,192,.22); padding:12px 14px 4px; }
+.pvcopilot-root .pvc-seg-graph-head { display:flex; align-items:baseline; gap:12px; }
+.pvcopilot-root .pvc-seg-graph-title { font-weight:800; color:#1c2540; font-size:14px; }
+.pvcopilot-root .pvc-seg-graph { width:100%; }
+.pvcopilot-root .pvc-seg-edit { margin-top:14px; }
+.pvcopilot-root .pvc-seg-edit-title { font-weight:800; color:#1c2540; margin-right:10px; font-size:13.5px; }
+.pvcopilot-root .pvc-seg-edit-hint { color:#697896; font-size:12.5px; }
+.pvcopilot-root .pvc-seg-chips { display:flex; flex-wrap:wrap; gap:6px; margin:8px 0; }
+.pvcopilot-root .pvc-seg-chip {
+  display:inline-flex; align-items:center; gap:6px; padding:3px 4px 3px 10px; border-radius:999px;
+  background:#e3ecff; color:#1f52d6; font-size:12.5px; font-weight:600; font-variant-numeric:tabular-nums;
+}
+.pvcopilot-root .pvc-seg-chip.is-manual { background:#fff; box-shadow:inset 0 0 0 1px #8fb4f6; }
+.pvcopilot-root .pvc-seg-chip-x { border:0; background:rgba(31,82,214,.10); color:inherit; width:22px; height:22px; border-radius:50%; cursor:pointer; line-height:1; }
+.pvcopilot-root .pvc-seg-chip-x:hover { background:rgba(31,82,214,.22); }
+.pvcopilot-root .pvc-seg-chip.is-potential { background:#fff; color:#1d4ed8; outline:1.5px dashed rgba(29,78,216,.55); outline-offset:-1.5px; }
+.pvcopilot-root .pvc-seg-chip-add { border:0; background:#1d4ed8; color:#fff; border-radius:999px; padding:2px 10px; font-size:12px; font-weight:600; cursor:pointer; }
+.pvcopilot-root .pvc-seg-chip-add:hover { background:#1e40af; }
+.pvcopilot-root .pvc-seg-edit-row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+.pvcopilot-root .pvc-seg-date {
+  width:150px; height:38px; box-sizing:border-box; padding:0 10px; border:1px solid rgba(139,157,192,.45);
+  border-radius:999px; background:#fff; color:#1c2540; font:600 13.5px Archivo,system-ui,sans-serif;
+  font-variant-numeric:tabular-nums;
+}
+.pvcopilot-root .pvc-seg-date:focus { outline:none; border-color:#2f6bff; box-shadow:0 0 0 3px rgba(47,107,255,.15); }
+.pvcopilot-root .pvc-seg-date::-webkit-calendar-picker-indicator { cursor:pointer; opacity:.6; }
+.pvcopilot-root #adv-seg-graph .nsewdrag { cursor:col-resize !important; }
+.pvcopilot-root .pvc-seg-ctl { height:38px; padding:0 16px; border-radius:999px; border:1px solid rgba(139,157,192,.45); background:#fff; color:#1f52d6; font-weight:700; font-size:13px; cursor:pointer; }
+.pvcopilot-root .pvc-seg-ctl:hover { border-color:#2f6bff; }
+.pvcopilot-root .pvc-seg-ctl.is-primary { background:#2f6bff; border-color:#2f6bff; color:#fff; }
+.pvcopilot-root .pvc-seg-edit-note:empty { display:none; }
+/* In the result's segment message the "Why?" card hangs from the message box
+   (not from the word), so it never runs off the right edge. */
+.pvcopilot-root .pvc-seg-bar > div:first-child { position:relative; }
+.pvcopilot-root .pvc-seg-bar .pvc-seg-why { position:static; }
+.pvcopilot-root .pvc-seg-bar .pvc-seg-why-tip { left:16px; top:calc(100% - 6px); width:min(560px,calc(100% - 32px)); }
+
+/* ---------------------------------------------------------------------------
+   Step 2: mandatory vs extra filters (rail group headings, extra-filter tabs,
+   their settings panel, and the result message).
+--------------------------------------------------------------------------- */
+.pvcopilot-root .pvc-filter-group {
+  display:flex; align-items:baseline; justify-content:space-between; gap:8px;
+  margin:4px 4px 8px; font-family:Archivo, system-ui, sans-serif;
+}
+.pvcopilot-root .pvc-filter-group + .pvc-filter-tab { margin-top:0; }
+.pvcopilot-root .pvc-filter-tab + .pvc-filter-group { margin-top:16px; }
+.pvcopilot-root .pvc-filter-group-title {
+  font-size:11.5px; font-weight:800; letter-spacing:.08em; text-transform:uppercase; color:#1e3a8a;
+}
+.pvcopilot-root .pvc-filter-group-note { font-size:11.5px; font-weight:600; color:#64748b; }
+.pvcopilot-root .pvc-xf-tab-title {
+  display:flex; align-items:center; justify-content:space-between; gap:8px;
+  font-size:14px; font-weight:700; color:#0f172a; line-height:1.3;
+  font-family:Archivo, system-ui, sans-serif;
+}
+.pvcopilot-root .pvc-xf-pill {
+  flex:0 0 auto; font-size:11px; font-weight:700; white-space:nowrap;
+  padding:2px 8px; border-radius:999px; color:#475569; background:#e2e8f0;
+}
+.pvcopilot-root .pvc-xf-pill.is-on { color:#1d4ed8; background:#dbeafe; }
+.pvcopilot-root .pvc-xf-pill.is-hand { color:#fff; background:#2f6bff; }
+.pvcopilot-root .pvc-xf-setting-label {
+  margin:16px 0 8px; font-size:12px; font-weight:700; color:#64748b;
+  text-transform:uppercase; letter-spacing:.08em; font-family:Archivo, system-ui, sans-serif;
+}
+.pvcopilot-root .pvc-xf-modes { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; }
+.pvcopilot-root .pvc-xf-modes label {
+  display:inline-flex; align-items:center; margin:0; cursor:pointer;
+  padding:7px 12px; border-radius:999px; border:1px solid #cbd5e1; background:#fff;
+  font-size:13px; font-weight:600; color:#0f172a; font-family:Archivo, system-ui, sans-serif;
+}
+.pvcopilot-root .pvc-xf-modes label:has(input:checked) { border-color:#2f6bff; background:#eff6ff; color:#1d4ed8; }
+.pvcopilot-root .pvc-xf-last { max-width:720px; }
+.pvcopilot-root .pvc-xf-hint { font-size:13px; color:#64748b; }
+.pvcopilot-root .pvc-xf-last > div > div + div,
+.pvcopilot-root .pvc-xf-line + .pvc-xf-line { margin-top:4px; }
+.pvcopilot-root .pvc-xf-muted { color:#64748b; font-size:12.5px; }
+.pvcopilot-root .pvc-xf-evidence { margin-top:8px; }
+.pvcopilot-root .pvc-xf-evidence summary { cursor:pointer; color:#2164bd; font-weight:700; }
+.pvcopilot-root .pvc-xf-evidence > div, .pvcopilot-root .pvc-xf-evidence > table { margin-top:6px; }
+.pvcopilot-root .pvc-xf-table { border-collapse:collapse; font-size:12.5px; margin:6px 0 4px; }
+.pvcopilot-root .pvc-xf-table th { text-align:left; font-weight:700; color:#334155; padding:3px 10px 3px 0; border-bottom:1px solid #e2e8f0; }
+.pvcopilot-root .pvc-xf-table td { padding:3px 10px 3px 0; color:#0f172a; border-bottom:1px solid #f1f5f9; vertical-align:top; }
+.pvcopilot-root .pvc-xf-result > div { position:relative; }
+.pvcopilot-root .pvc-xf-result .pvc-seg-why { position:static; }
+.pvcopilot-root .pvc-xf-result .pvc-seg-why-tip { left:16px; top:calc(100% - 6px); width:min(560px,calc(100% - 32px)); }
+.pvcopilot-root .pvc-fact-tip-group {
+  margin-top:8px; padding-top:6px; border-top:1px solid rgba(255,255,255,.18);
+  color:#93c5fd; font-weight:700; font-size:11.5px;
+}
+.pvcopilot-root .pvc-xf-table td:not(:last-child) { white-space:nowrap; }
+
+/* Step 2 round 2: top-right actions (Estimate values, Extra filters, Rules | LLM)
+   and the extra filters' value fields. */
+.pvcopilot-root .pvc-filter-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.pvcopilot-root .pvc-xf-method {
+  display:inline-flex; padding:3px; border-radius:999px; background:#e8eefc; border:1px solid #c9d6f2;
+}
+.pvcopilot-root .pvc-xf-method label {
+  margin:0; padding:6px 14px; border-radius:999px; cursor:pointer; user-select:none;
+  font-size:13px; font-weight:700; color:#475569; font-family:Archivo, system-ui, sans-serif;
+}
+.pvcopilot-root .pvc-xf-method label:has(input:checked) { background:#fff; color:#1d4ed8; box-shadow:0 1px 3px rgba(15,23,42,.12); }
+.pvcopilot-root .pvc-xf-fields { display:flex; flex-direction:column; gap:12px; }
+.pvcopilot-root .pvc-xf-field-label {
+  display:block; margin-bottom:5px; font-size:13px; font-weight:700; color:#0f172a;
+  font-family:Archivo, system-ui, sans-serif;
+}
+.pvcopilot-root .pvc-xf-field-row { display:flex; align-items:center; gap:8px; }
+.pvcopilot-root .pvc-xf-unit { font-size:13px; color:#64748b; }
+.pvcopilot-root .pvc-xf-input {
+  width:120px; padding:7px 10px; border:1px solid #cbd5e1; border-radius:10px; background:#fff;
+  font-size:14px; color:#0f172a;
+}
+.pvcopilot-root .pvc-xf-textarea {
+  width:min(420px, 100%); min-height:96px; padding:8px 10px; border:1px solid #cbd5e1; border-radius:10px;
+  background:#fff; font:13px/1.5 "JetBrains Mono", ui-monospace, monospace; color:#0f172a;
+}
+.pvcopilot-root .pvc-xf-input:focus, .pvcopilot-root .pvc-xf-textarea:focus { outline:none; border-color:#2f6bff; box-shadow:0 0 0 3px rgba(47,107,255,.15); }
+
+/* Step 2 round 3: filters in a row of four, settings below. */
+.pvcopilot-root .pvc-advanced-filter-split { grid-template-columns:minmax(0,1fr) !important; gap:14px !important; }
+.pvcopilot-root .pvc-filter-rail {
+  display:grid; grid-template-columns:repeat(4, minmax(0,1fr)); gap:10px; align-items:stretch;
+}
+.pvcopilot-root .pvc-filter-rail .pvc-filter-group { grid-column:1 / -1; margin:2px 2px 0; justify-content:flex-start; gap:12px; }
+.pvcopilot-root .pvc-filter-rail .pvc-filter-tab + .pvc-filter-group { margin-top:8px; }
+.pvcopilot-root .pvc-filter-rail .pvc-filter-tab { margin-bottom:0 !important; min-height:72px; }
+.pvcopilot-root .pvc-filter-detail { min-height:0; }
+@media (max-width:900px){ .pvcopilot-root .pvc-filter-rail { grid-template-columns:repeat(2, minmax(0,1fr)); } }
+.pvcopilot-root .pvc-est-row + .pvc-est-row { margin-top:4px; }
+
+/* Round 4: parameter fields two per row (label and box on one line). */
+.pvcopilot-root .pvc-param-grid {
+  display:grid; grid-template-columns:repeat(2, minmax(0, 1fr)); gap:12px 28px; max-width:860px;
+}
+.pvcopilot-root .pvc-pf.is-full { grid-column:1 / -1; }
+.pvcopilot-root .pvc-pf-row { display:flex; align-items:center; gap:12px; }
+.pvcopilot-root .pvc-pf-label {
+  flex:0 0 150px; margin:0; font-size:13px; font-weight:600; color:#0f172a;
+  font-family:Archivo, system-ui, sans-serif; line-height:1.3;
+}
+.pvcopilot-root .pvc-pf-label.has-tip { cursor:help; text-decoration:underline dotted #94a3b8; text-underline-offset:3px; }
+.pvcopilot-root .pvc-pf-control { flex:1 1 auto; min-width:0; }
+.pvcopilot-root .pvc-pf.is-full .pvc-pf-control { max-width:420px; }
+.pvcopilot-root .pvc-pf-section {
+  margin:16px 0 8px; font-size:12px; font-weight:700; color:#64748b; text-transform:uppercase;
+  letter-spacing:.08em; cursor:help; font-family:Archivo, system-ui, sans-serif;
+}
+@media (max-width:760px){ .pvcopilot-root .pvc-param-grid { grid-template-columns:minmax(0,1fr); } }
+
+/* Round 4: statistical methods three per row; PVPRO block faded when disabled. */
+.pvcopilot-root #metric-stat-radio { grid-template-columns:repeat(3, minmax(0, 1fr)) !important; }
+@media (max-width:1000px){ .pvcopilot-root #metric-stat-radio { grid-template-columns:repeat(2, minmax(0, 1fr)) !important; } }
+@media (max-width:640px){ .pvcopilot-root #metric-stat-radio { grid-template-columns:minmax(0, 1fr) !important; } }
+.pvcopilot-root .pvc-pvpro-block { transition:opacity .2s ease, filter .2s ease; }
+.pvcopilot-root .pvc-pvpro-block:has(#metric-pvpro-radio input:disabled) { opacity:.45; filter:grayscale(1); }
+.pvcopilot-root .pvc-pvpro-block:has(#metric-pvpro-radio input:disabled) label { cursor:not-allowed !important; }

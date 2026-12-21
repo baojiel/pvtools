@@ -438,7 +438,7 @@ html, body { overflow-x: hidden; }
 /* ==========================================================================
    5. Run button
    ========================================================================== */
-#analyze-button.pv-run-button {
+:is(#analyze-button, #loc-run-button).pv-run-button {
     position: relative;
     overflow: hidden;
     width: 100%;
@@ -461,7 +461,7 @@ html, body { overflow-x: hidden; }
     transition: background 0.15s ease, transform 0.15s ease,
                 box-shadow 0.15s ease, color 0.15s ease;
 }
-#analyze-button.pv-run-button:hover {
+:is(#analyze-button, #loc-run-button).pv-run-button:hover {
     background: rgba(222, 239, 252, 0.92) !important;
     background-color: rgba(222, 239, 252, 0.92) !important;
     color: #0070C0;
@@ -471,7 +471,7 @@ html, body { overflow-x: hidden; }
         0 2px 4px rgba(40, 60, 80, 0.06),
         0 12px 30px rgba(40, 60, 80, 0.14);
 }
-#analyze-button.pv-run-button:active {
+:is(#analyze-button, #loc-run-button).pv-run-button:active {
     transform: translateY(0) scale(0.99);
     background: rgba(202, 226, 245, 0.95) !important;
     background-color: rgba(202, 226, 245, 0.95) !important;
@@ -479,7 +479,7 @@ html, body { overflow-x: hidden; }
         inset 0 2px 5px rgba(40, 60, 80, 0.10),
         0 3px 10px rgba(40, 60, 80, 0.10);
 }
-#analyze-button.pv-run-button:focus-visible {
+:is(#analyze-button, #loc-run-button).pv-run-button:focus-visible {
     outline: none;
     box-shadow: 0 0 0 3px rgba(0, 112, 192, 0.30);
 }
@@ -674,3 +674,481 @@ html, body { overflow-x: hidden; }
     .pv-upload-zone, .pv-clear-btn, .pv-dataset-img,
     .pv-bar-fill { transition: none !important; }
 }
+/* ==========================================================================
+   9. EL defect-localization demo (between the hero and the bottom band)
+      Reuses the stage / model / result classes above; only additions here.
+   ========================================================================== */
+.pv-loc-page {
+    width: 100vw;
+    position: relative;
+    left: 50%;
+    margin-left: -50vw;
+    /* white, to stand apart from the grey-blue hero above and the blue band below */
+    background:
+        radial-gradient(800px 340px at 92% 0%, rgba(0, 112, 192, 0.035), transparent 60%),
+        #FFFFFF;
+    border-top: 1px solid #DDE6EE;
+    box-shadow: 0 -10px 30px rgba(40, 60, 80, 0.04);
+    padding: 44px 0 34px;
+}
+.pv-loc-header { margin-bottom: 26px; }
+.pv-loc-pill {
+    display: inline-block;
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: #0070C0;
+    background: rgba(0, 112, 192, 0.09);
+    border-radius: 999px;
+    padding: 4px 12px;
+    margin-bottom: 10px;
+}
+.pv-loc-title {
+    font-size: clamp(1.3rem, 2.2vw, 1.8rem);
+    font-weight: 800;
+    color: #2E3A46;
+    letter-spacing: -0.01em;
+    margin-bottom: 6px;
+}
+.pv-hero-sub.pv-loc-sub { white-space: normal !important; max-width: 760px; }
+
+/* Draggable samples + drop target feedback */
+.pv-loc-thumb { cursor: grab; }
+.pv-loc-thumb:active { cursor: grabbing; }
+body.pv-loc-dragging .pv-loc-drop {
+    box-shadow:
+        0 0 0 12px rgba(255, 255, 255, 0.65),
+        0 0 0 14px rgba(46, 147, 232, 0.55),
+        0 22px 50px rgba(0, 112, 192, 0.16);
+}
+.pv-loc-drop.pv-loc-dragover {
+    background: linear-gradient(170deg, #F3F9FF 0%, #E2EFFA 100%);
+    box-shadow:
+        0 0 0 12px rgba(255, 255, 255, 0.7),
+        0 0 0 15px rgba(0, 112, 192, 0.75),
+        0 26px 56px rgba(0, 112, 192, 0.22);
+}
+
+/* Results: ground truth vs model, side by side */
+#loc-result > * { animation: pv-fade-up 0.4s ease both; }
+.pv-loc-found { font-size: 1.05rem; }
+.pv-loc-figs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+}
+/* result: ground-truth / model figures left, scores right */
+.pv-loc-res-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+    gap: 24px;
+    align-items: start;
+}
+.pv-loc-metrics .pv-res-why { margin-top: 12px; }
+@media (max-width: 767px) {
+    .pv-loc-res-grid { grid-template-columns: 1fr; gap: 16px; }
+}
+.pv-loc-img {
+    display: block;
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    object-fit: cover;
+    border-radius: 14px;
+    border: 1px solid #E3EAF0;
+    box-shadow: 0 6px 18px rgba(40, 60, 80, 0.10);
+}
+.pv-loc-cap {
+    margin-top: 6px;
+    text-align: center;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: #5D6B78;
+}
+.pv-loc-swatch {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 3px;
+    margin-right: 6px;
+    vertical-align: -1px;
+}
+.pv-loc-swatch-gt   { background: var(--pv-loc-gt); }
+.pv-loc-swatch-pred { background: var(--pv-loc-pred); }
+.pv-loc-bar-row { grid-template-columns: 128px 1fr 44px; }
+.pv-loc-area {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 10px;
+    margin-top: 4px;
+    padding-top: 10px;
+    border-top: 1px solid #E9EEF2;
+    font-size: 0.8rem;
+    color: #5D6B78;
+}
+.pv-loc-area-val { color: #8A97A3; }
+.pv-loc-area-gt   { font-weight: 700; color: #B58500; }
+.pv-loc-area-pred { font-weight: 700; color: #0070C0; }
+.pv-loc-raw-pre { max-height: 220px; overflow: auto; }
+
+@media (prefers-reduced-motion: reduce) {
+    #loc-result > * { animation: none !important; }
+}
+
+/* Model picker for the localization demo: one row of pills (keeps the right column short) */
+.pv-loc-model-radio {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+.pv-loc-model-radio label,
+.pv-loc-model-radio label:hover {
+    padding: 9px 18px !important;
+    border: 1px solid #DFE7ED;
+    border-radius: 999px;
+    background: #FFFFFF;
+}
+.pv-loc-model-radio label:hover { border-color: #9CC7E8; }
+.pv-loc-model-radio label:has(input[type="radio"]:checked) {
+    border-color: #0070C0;
+    background: rgba(0, 112, 192, 0.06);
+}
+
+/* Localization run button: compact, with the time hint beside it */
+.pv-loc-run-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 16px;
+    margin-top: 20px;
+}
+.pv-loc-run-row .pv-hint { margin-top: 0; }
+#loc-run-button.pv-run-button {
+    width: auto;
+    min-width: 220px;
+    margin-top: 0;
+    padding: 12px 34px;
+}
+
+/* 50/50 layout: tighter model pills so all three fit on one row */
+.pv-loc-model-radio { gap: 8px; }
+.pv-loc-model-radio label,
+.pv-loc-model-radio label:hover {
+    padding: 8px 14px !important;
+    font-size: 0.9em !important;
+}
+.pv-loc-model-radio input[type="radio"] { margin-right: 8px !important; }
+
+/* Result view switch: separate images <-> one overlaid image */
+.pv-loc-switch { display: flex; justify-content: flex-end; margin: -4px 0 10px; }
+.pv-loc-switch label {
+    display: inline-flex !important;
+    align-items: center;
+    gap: 8px;
+    margin: 0 !important;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: #5D6B78;
+    cursor: pointer;
+    user-select: none;
+}
+.pv-loc-switch input[type="checkbox"] {
+    -webkit-appearance: none;
+    appearance: none;
+    position: relative;
+    width: 32px;
+    height: 18px;
+    margin: 0 !important;
+    border-radius: 999px;
+    background: #D5DEE6;
+    cursor: pointer;
+    transition: background 0.18s ease;
+}
+.pv-loc-switch input[type="checkbox"]::before {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #FFFFFF;
+    box-shadow: 0 1px 3px rgba(40, 60, 80, 0.30);
+    transition: transform 0.18s ease;
+}
+.pv-loc-switch input[type="checkbox"]:checked { background: #0070C0; }
+.pv-loc-switch input[type="checkbox"]:checked::before { transform: translateX(14px); }
+.pv-loc-switch label:has(input:checked) { color: #0070C0; }
+
+.pv-loc-overlay-fig { display: none; max-width: 300px; margin: 0 auto; }
+.pv-loc-viewbox:has(.pv-loc-switch input:checked) .pv-loc-figs { display: none; }
+.pv-loc-viewbox:has(.pv-loc-switch input:checked) .pv-loc-overlay-fig {
+    display: block;
+    animation: pv-fade-up 0.3s ease both;
+}
+.pv-loc-swatch-gap { margin-left: 14px; }
+
+/* Switch left-aligned; overlay image same size as one separate image, legend below it, one item per line */
+.pv-loc-switch { justify-content: flex-start; }
+.pv-loc-overlay-fig { max-width: none; margin: 0; }
+.pv-loc-overlay-fig .pv-loc-img { width: calc(50% - 6px); }
+.pv-loc-legend {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 8px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: #5D6B78;
+}
+
+/* Bigger overlay image + zoom button + pop-up */
+.pv-loc-overlay-fig .pv-loc-img { width: 100%; }
+.pv-loc-overlay-fig .pv-loc-zoomwrap { width: 78%; }
+.pv-loc-zoomwrap { position: relative; cursor: zoom-in; }
+.pv-loc-zoom {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: none;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.88);
+    color: #3C4854;
+    font-size: 0.9rem;
+    line-height: 26px;
+    cursor: pointer;
+    box-shadow: 0 2px 8px rgba(40, 60, 80, 0.22);
+    opacity: 0.85;
+    transition: opacity 0.15s ease, transform 0.15s ease, color 0.15s ease;
+}
+.pv-loc-zoomwrap:hover .pv-loc-zoom { opacity: 1; color: #0070C0; transform: scale(1.08); }
+
+.pv-loc-lb {
+    position: fixed;
+    inset: 0;
+    z-index: 2000;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(20, 30, 42, 0.72);
+    backdrop-filter: blur(3px);
+    -webkit-backdrop-filter: blur(3px);
+    cursor: zoom-out;
+}
+.pv-loc-lb.pv-loc-lb-open { display: flex; animation: pv-fade-up 0.2s ease both; }
+.pv-loc-lb-panel {
+    position: relative;
+    background: #FFFFFF;
+    border-radius: 18px;
+    padding: 14px 14px 10px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+    cursor: default;
+}
+.pv-loc-lb-img {
+    display: block;
+    width: min(82vh, 86vw, 760px);
+    height: auto;
+    border-radius: 12px;
+}
+.pv-loc-lb-cap {
+    margin-top: 8px;
+    text-align: center;
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: #5D6B78;
+}
+.pv-loc-lb-close {
+    position: absolute;
+    top: -12px;
+    right: -12px;
+    width: 32px;
+    height: 32px;
+    border: none;
+    border-radius: 50%;
+    background: #FFFFFF;
+    color: #5D6B78;
+    cursor: pointer;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+}
+.pv-loc-lb-close:hover { color: #E24B4A; }
+
+/* Result colours in one place (keep in sync with GT_RGB / PRED_RGB in pv_el_localization.py) */
+:root {
+    --pv-loc-gt: #F5B700;
+    --pv-loc-pred: #0070C0;
+    --pv-loc-both: #4D6F60;
+}
+.pv-loc-swatch-gt   { background: var(--pv-loc-gt); }
+.pv-loc-swatch-pred { background: var(--pv-loc-pred); }
+.pv-loc-swatch-both { background: var(--pv-loc-both); }
+
+/* Smaller pop-up; legend over the image, bottom-left, translucent */
+.pv-loc-lb-panel { padding: 12px; }
+.pv-loc-lb-imgwrap { position: relative; }
+.pv-loc-lb-img { width: min(64vh, 72vw, 560px); }
+.pv-loc-lb-legend {
+    position: absolute;
+    left: 10px;
+    bottom: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 7px 11px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.72);
+    backdrop-filter: blur(4px);
+    -webkit-backdrop-filter: blur(4px);
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: #3C4854;
+    box-shadow: 0 2px 10px rgba(40, 60, 80, 0.15);
+}
+
+/* ==========================================================================
+   10. Progress box for background LLM runs (both demos)
+       page_supporting_files/llm_job_progress.py
+   ========================================================================== */
+.pv-job-progress {
+    position: relative;
+    margin-top: 14px;
+    padding: 9px 14px;
+    text-align: left;
+    background: rgba(0, 112, 192, 0.035);
+    border: 1px solid #E4ECF3;
+    border-radius: 12px;
+    font-size: 0.8rem;
+    color: #8A97A3;
+    animation: pv-fade-up 0.25s ease both;
+}
+.pv-job-hidden { display: none; }
+.pv-job-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    min-height: 22px;
+    padding-right: 64px;          /* room for the Details toggle */
+}
+.pv-job-dot { width: 7px; height: 7px; border-radius: 50%; background: #9AA6B1; flex: 0 0 auto; }
+@keyframes pv-job-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50%      { opacity: 0.35; transform: scale(0.8); }
+}
+.pv-job-running .pv-job-dot { background: #0070C0; animation: pv-job-pulse 1.2s ease-in-out infinite; }
+.pv-job-done .pv-job-dot    { background: #2E9E6A; }
+.pv-job-error  { background: rgba(225, 168, 45, 0.07); border-color: rgba(225, 168, 45, 0.35); }
+.pv-job-error .pv-job-dot   { background: #E1A82D; }
+.pv-job-error .pv-job-text  { color: #B7791F; }
+.pv-job-text { color: #4A5560; font-weight: 600; }
+.pv-job-elapsed, .pv-job-elapsed-final { color: #9AA6B1; font-variant-numeric: tabular-nums; }
+.pv-job-stop {
+    padding: 0 10px;
+    border: 1px solid #DFE7ED;
+    border-radius: 999px;
+    background: #FFFFFF;
+    color: #7A8794;
+    font-size: 0.72rem;
+    font-weight: 600;
+    line-height: 20px;
+    cursor: pointer;
+    transition: color 0.15s ease, border-color 0.15s ease;
+}
+.pv-job-stop:hover { color: #E24B4A; border-color: #F0B4B3; }
+
+/* Details: toggle sits in the top-right corner, log opens below the status row */
+.pv-job-details > summary {
+    position: absolute;
+    top: 10px;
+    right: 14px;
+    list-style: none;
+    cursor: pointer;
+    color: #A7B2BC;
+    font-size: 0.74rem;
+    user-select: none;
+}
+.pv-job-details > summary::-webkit-details-marker { display: none; }
+.pv-job-details > summary::after { content: ' ▾'; font-size: 0.85em; }
+.pv-job-details[open] > summary::after { content: ' ▴'; }
+.pv-job-details > summary:hover { color: #0070C0; }
+.pv-job-details > summary:focus-visible { outline: 2px solid rgba(0, 112, 192, 0.35); border-radius: 4px; }
+.pv-job-log {
+    margin-top: 9px;
+    padding-top: 8px;
+    border-top: 1px solid #E4ECF3;
+    max-height: 220px;
+    overflow: auto;
+}
+.pv-job-logrow {
+    display: grid;
+    grid-template-columns: 44px 1fr;
+    gap: 12px;
+    padding: 2px 0;
+    font-size: 0.74rem;
+    line-height: 1.45;
+}
+.pv-job-t { text-align: right; color: #A7B2BC; font-variant-numeric: tabular-nums; }
+.pv-job-m { color: #5D6B78; word-break: break-word; }
+.pv-job-logrow-warn .pv-job-m { color: #B7791F; }
+.pv-job-tracebox { margin: 6px 0 0 56px; }
+.pv-job-tracebox > summary { cursor: pointer; color: #A7B2BC; font-size: 0.72rem; }
+.pv-job-trace {
+    margin: 4px 0 0;
+    max-height: 180px;
+    overflow: auto;
+    padding: 8px 10px;
+    background: #FFFFFF;
+    border: 1px solid #EEF2F5;
+    border-radius: 8px;
+    font-size: 0.68rem;
+    color: #5D6B78;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+@media (prefers-reduced-motion: reduce) {
+    .pv-job-running .pv-job-dot, .pv-job-progress { animation: none; }
+}
+
+/* Localization result: more air, fewer words (explanations fold away) */
+.pv-loc-res-grid { gap: 32px; }
+.pv-loc-bars .pv-bar-row { margin-bottom: 14px; }
+.pv-loc-bar-row { grid-template-columns: 96px 1fr 44px; }
+.pv-loc-stats {
+    display: flex;
+    gap: 32px;
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid #E9EEF2;
+}
+.pv-loc-stat-num { font-size: 1.25rem; font-weight: 800; line-height: 1.2; }
+.pv-loc-stat-lab { font-size: 0.74rem; color: #9AA6B1; }
+.pv-loc-folds { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 20px; }
+.pv-loc-fold[open] { flex-basis: 100%; order: 2; }
+.pv-loc-fold > summary {
+    display: inline-block;
+    list-style: none;
+    cursor: pointer;
+    font-size: 0.76rem;
+    color: #9AA6B1;
+    user-select: none;
+}
+.pv-loc-fold > summary::-webkit-details-marker { display: none; }
+.pv-loc-fold > summary::before { content: '▸ '; }
+.pv-loc-fold[open] > summary::before { content: '▾ '; }
+.pv-loc-fold > summary:hover { color: #0070C0; }
+.pv-loc-note {
+    margin-top: 6px;
+    padding: 10px 12px;
+    background: #F6F8FA;
+    border-radius: 10px;
+    font-size: 0.78rem;
+    line-height: 1.55;
+    color: #5D6B78;
+}
+.pv-loc-note p { margin: 0 0 6px; }
+.pv-loc-note .pv-loc-note-ref { margin: 0; color: #8A97A3; }
+.pv-loc-fold .pv-loc-raw-pre { margin-top: 6px; }

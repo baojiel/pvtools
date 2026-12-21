@@ -5,8 +5,8 @@ other PVTOOLS tools (styles: assets/cross_promo.css).
     from utils.cross_promo import promo_bar
     promo_bar("string-length")
 
-Closing it is remembered in the browser (localStorage), so it stays hidden on
-later visits. Links carry ?from=<source page>.
+Closing it hides it for this page view only; it shows again on every reload.
+Links carry ?from=<source page>.
 """
 from dash import html, dcc, Input, Output, State
 
@@ -28,7 +28,7 @@ def promo_bar(source):
             html.Span("→", className="pvx-arrow"),
         ], href=f"{href}?from={source}", className="pvx-link"))
     return html.Div([
-        dcc.Store(id="pvx-dismissed", storage_type="local"),
+        dcc.Store(id="pvx-dismissed", storage_type="memory"),
         html.Span("Also from PVTOOLS:", className="pvx-label"),
         html.Span(links, className="pvx-links"),
         html.Button("×", id="pvx-close", n_clicks=0, className="pvx-close",
@@ -36,7 +36,7 @@ def promo_bar(source):
     ], id="pvx-bar", className="pvx-bar")
 
 
-# Hide on click, and stay hidden on later visits (no server round trip).
+# Hide on click until the page is reloaded (no server round trip).
 app.clientside_callback(
     """
     function(n, dismissed) {

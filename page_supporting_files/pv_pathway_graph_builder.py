@@ -44,6 +44,64 @@ def split_into_pathways(nodes):
 
     return pathways
 
+def _quotes(locs):
+    """information_locations -> JSON-safe list of {quote, page, line, section}."""
+    out = []
+    for loc in (locs if locs is not None else []):
+        try:
+            q = str(loc.get("quote") or "").strip()
+        except AttributeError:
+            continue
+        if not q:
+            continue
+        def num(v):
+            try:
+                return int(v)
+            except (TypeError, ValueError):
+                return None
+        out.append({"quote": q, "page": num(loc.get("page")), "line": num(loc.get("line")),
+                    "section": str(loc.get("section") or "")})
+    return out
+
+
+
+import re as _re
+
+
+def _links(raw, selected_ids):
+    """child_links (JSON string in the parquet) -> list of dicts for the detail panel, only links shown in this pathway"""
+    if raw is None or (isinstance(raw, float)):
+        return []
+    try:
+        L = json.loads(raw) if isinstance(raw, str) else list(raw)
+    except (ValueError, TypeError):
+        return []
+    return [l for l in L if l.get("target") in selected_ids]
+import textwrap as _tw
+
+_LINE_CH = 15          # ~chars per line at 18px bold in a 168px text box
+_DETAIL_MAX = 70       # specific part of a "Class: detail" label shown on the node
+
+
+def node_label(term):
+    """Short on-node label. v3 terms look like 'Class name (examples): paper-specific detail';
+    show the class name without its parenthetical, then a trimmed detail on the next line."""
+    t = str(term or "").strip()
+    if ": " in t:
+        head, detail = t.split(": ", 1)
+        head = _re.sub(r"\s*\(.*?\)", "", head).strip() or head
+        detail = detail.strip()
+        if len(detail) > _DETAIL_MAX:
+            detail = detail[:_DETAIL_MAX].rsplit(" ", 1)[0] + "…"
+        return f"{head}:\n{detail}" if detail else head
+    return t if len(t) <= 90 else t[:90].rsplit(" ", 1)[0] + "…"
+
+
+def node_height(label, line_ch=_LINE_CH):
+    lines = sum(max(1, len(_tw.wrap(part, line_ch))) for part in label.split("\n"))
+    return max(60, 23 * lines + 22)
+
+
 def build_elements(json_data, pathway_idx=0):
     """
     Build Cytoscape elements for a selected pathway
@@ -80,10 +138,35 @@ def build_elements(json_data, pathway_idx=0):
         "performance_impact": 0
     }
 
-    for n in nodes:
-        if n["id"] not in selected_ids:
-            continue
+    # columns: category, plus one sub-column per same-category step (M->M, P->P), so chains read left to right
+    sel = [n for n in nodes if n["id"] in selected_ids]
+    by_id = {n["id"]: n for n in sel}
+    sub = {n["id"]: 0 for n in sel}
+    back = ("cascade", "thermal_feedback")
+    for _ in range(20):
+        changed = False
+        for n in sel:
+            kinds = list(n.get("child_kinds", [])) if n.get("child_kinds") is not None else []
+            for j, c in enumerate(n["child_ids"]):
+                if c in by_id and by_id[c]["category"] == n["category"] and (kinds[j] if j < len(kinds) else "forward") not in back \
+                        and sub[c] < sub[n["id"]] + 1 and sub[n["id"]] < 6:
+                    sub[c] = sub[n["id"]] + 1; changed = True
+        if not changed:
+            break
+    order = ["stressor", "mechanism", "failure", "performance_impact"]
+    base, acc = {}, 0
+    for cat in order:
+        depth = max([sub[n["id"]] for n in sel if n["category"] == cat], default=-1)
+        if depth >= 0:
+            base[cat] = acc; acc += depth + 1
+    col_y = {}
+    # node width adapts to the number of columns: many columns -> narrower nodes with wrapped text, so the
+    # graph still fits the box at ~zoom 1 and the 18px font stays readable (2026-11-16)
+    ncol = max(acc, 1)
+    node_w = int(max(118, min(180, 1050 / ncol - 44)))
+    line_ch = max(9, int((node_w - 14) / 10.6))
 
+    for n in sel:
         cat = n["category"]
 
         # tooltip text
@@ -93,29 +176,51 @@ def build_elements(json_data, pathway_idx=0):
             f"{n.get('reasoning', '')}"
         )
 
-        # position
-        x = category_x.get(cat, 0) * 200
-        y = y_counter[cat] * 80
-        y_counter[cat] += 1
+        col = base.get(cat, 0) + sub[n["id"]]
+        label = node_label(n["brief_term"])
+        h = node_height(label, line_ch)
+        x = col * (node_w + 44)
+        y = col_y.get(col, 0) + h / 2          # stack by real node height so tall nodes never overlap
+        col_y[col] = col_y.get(col, 0) + h + 30
 
         elements.append({
             "data": {
                 "id": str(n["id"]),
-                "label": n["brief_term"],
+                "label": label,
+                "full_label": str(n["brief_term"]),
+                "h": h,
+                "w": node_w,
+                "tw": node_w - 12,
                 "category": cat,
-                "title": tooltip
+                "title": tooltip,
+                # raw source text for the node detail panel
+                "detailed": str(n.get("detailed_term") or ""),
+                "reasoning": str(n.get("reasoning") or ""),
+                "child_reasoning": str(n.get("child_reasoning") or ""),
+                # v3 (2026-11-16): named links with edge reasoning + quotes, standard class, measured change
+                "child_links": _links(n.get("child_links"), selected_ids),
+                "concept_name": str(n.get("concept_name") or ""),
+                "changes": str(n.get("changes") or ""),
+                "components": [str(c) for c in (n.get("components") if n.get("components") is not None else [])],
+                "quotes": _quotes(n.get("information_locations")),
             },
             "position": {"x": x, "y": y}
         })
 
-        # edges
-        for child in n["child_ids"]:
+        # edges (v3 data: evidence letter D/O/E/I/S on each edge, * = no mechanism stated)
+        ev = list(n.get("child_evidence", [])) if n.get("child_evidence") is not None else []
+        kinds = list(n.get("child_kinds", [])) if n.get("child_kinds") is not None else []
+        for j, child in enumerate(n["child_ids"]):
             if child in selected_ids:
+                kind = kinds[j] if j < len(kinds) else "forward"
                 elements.append({
                     "data": {
                         "source": str(n["id"]),
-                        "target": str(child)
-                    }
+                        "target": str(child),
+                        "evidence": ev[j] if j < len(ev) else "",
+                        "kind": kind,
+                    },
+                    "classes": "feedback" if kind in back else "",
                 })
 
     return elements, len(pathways)

@@ -25,8 +25,24 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 # )
 
 client = openai.OpenAI(
-    api_key= OPENAI_API_KEY
+    api_key= OPENAI_API_KEY or "missing"
 )
+
+
+def _chat(prompt, where):
+    """LLM call for this page: the site's default fast model (Claude Haiku 5.5
+    via analysis_utils.fast_create, falls back to GPT-5.4 mini on failure)."""
+    from page_supporting_files.analysis_utils import fast_create
+    return fast_create([{"role": "user", "content": prompt}], where=where,
+                       temperature=0, max_tokens=4000)
+
+
+def _json_text(content):
+    """Strip code fences / stray prose around the JSON object."""
+    content = re.sub(r"^```(?:json)?", "", content.strip())
+    content = re.sub(r"```$", "", content).strip()
+    m = re.search(r"\{.*\}", content, re.S)
+    return m.group(0) if m else content
 
 BASE_DIR = os.path.dirname(os.path.dirname(__file__))
 COLUMN_INFO_PATH = os.path.join(BASE_DIR, "data", "data_column_info.json")
@@ -239,16 +255,10 @@ def get_chat_response(question, knowledge_text):
     prompt = build_chat_prompt(question, knowledge_text)
 
     start_time = time.time()
-    response = client.chat.completions.create(
-        model="gpt-5.4-nano",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0
-    )
+    response = _chat(prompt, "Field Degradation chat")
     elapsed_time = time.time() - start_time
 
-    content = response.choices[0].message.content.strip()
-    content = re.sub(r"^```json", "", content)
-    content = re.sub(r"```$", "", content).strip()
+    content = _json_text(response.choices[0].message.content or "")
 
     try:
         result = json.loads(content)
@@ -276,20 +286,13 @@ def get_filter_from_llm(question):
 
     start_time = time.time()  # start timer
 
-    response = client.chat.completions.create(
-        model="gpt-5.4-nano",
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0
-    )
+    response = _chat(prompt, "Field Degradation filter")
 
     end_time = time.time()  # end timer
     elapsed_time = end_time - start_time
 
-    content = response.choices[0].message.content.strip()
-
-    # remove markdown code blocks if present
-    content = re.sub(r"^```json", "", content)
-    content = re.sub(r"```$", "", content).strip()
+    # remove markdown code blocks / stray prose if present
+    content = _json_text(response.choices[0].message.content or "")
 
     try:
         result = json.loads(content)

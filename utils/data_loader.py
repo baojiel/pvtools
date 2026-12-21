@@ -5,7 +5,8 @@ logger = logging.getLogger(__name__)
 
 _df_cache = None
 
-NEW_DATA = "data/data_2609_w_rate.parquet"     # validated 2026-09 dataset (rows with a rate only; git-ignored)
+NEW_DATA = "data/data_2612_w_rate.parquet"    # dataset v3.0 = public release / paper (2,113 records / 655 papers; git-ignored)
+# previous: data/data_2611_w_rate.parquet (v1.0, 2,210 records), data/data_2610b_w_rate.parquet (2,040 records)
 OLD_DATA = "data/data_2605_w_pvcz.parquet"
 
 

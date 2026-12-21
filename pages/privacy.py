@@ -32,10 +32,11 @@ layout = dbc.Container([
             html.Li("PV Image Analysis: the image you analyze is sent through OpenRouter to "
                     "the model you choose (OpenAI, Google or Anthropic)."),
             html.Li("PV-Copilot: the column names of your file (not the data values) are "
-                    "sent to OpenAI to identify the variables. If you use the AI "
-                    "assistant, your question and a summary of your analysis results "
-                    "are sent to OpenAI."),
-            html.Li("Field Degradation AI chat: your question is sent to OpenAI."),
+                    "sent to Anthropic (or OpenAI as a backup) to identify the variables. "
+                    "If you use the AI assistant, your question and a summary of your "
+                    "analysis results are sent to Anthropic (or OpenAI as a backup)."),
+            html.Li("Field Degradation AI chat: your question is sent to Anthropic "
+                    "(or OpenAI as a backup)."),
         ]),
         html.P("These providers process the content under their own terms. Please do not "
                "upload data or images you are not allowed to share with them.")),
@@ -73,7 +74,7 @@ layout = dbc.Container([
 
     _section("Questions",
         html.P(["Questions or requests about this page: open an issue on ",
-                html.A("GitHub", href="https://github.com/lbj2011/pvtools/issues",
+                html.A("GitHub", href="https://github.com/baojiel/pvtools/issues",
                        target="_blank"), "."])),
 ], style={"maxWidth": "860px"}, className="mb-5")
 

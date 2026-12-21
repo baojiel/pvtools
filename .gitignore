@@ -76,6 +76,7 @@ dataset_review/data/
 
 # unpublished full dataset: shipped with the Docker image only, never committed
 data/data_2609_w_rate.parquet
+data/data_2610b_w_rate.parquet
 pvcopilot_pkg/
 
 # local usage logs (utils/usage_log.py)
@@ -93,3 +94,9 @@ _to_delete*/
 Claude outputs/
 *.tmp
 *.csstemp
+data/data_2611_w_rate.parquet
+data/data_2612_w_rate.parquet
+
+# raw PVDAQ download (validation), not for git
+data/pvdaq_raw/
+.haiku_test_bundle.tgz

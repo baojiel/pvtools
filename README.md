@@ -61,7 +61,7 @@ Features:
 
 Paper: B. Li and A. Jain, "PV Copilot: A Large Language Model–Enabled Tool for End-to-End PV Degradation Analysis," *2026 IEEE Photovoltaic Specialists Conference (PVSC)*, 2026.
 
-Offline Python package: [github.com/lbj2011/PVCopilot](https://github.com/lbj2011/PVCopilot) · [PyPI: pvcopilot](https://pypi.org/project/pvcopilot/)
+Offline Python package: [github.com/baojiel/PVCopilot](https://github.com/baojiel/PVCopilot) · [PyPI: pvcopilot](https://pypi.org/project/pvcopilot/)
 
 ---
 
@@ -174,7 +174,7 @@ pvtools/
 ├── page_supporting_files/   # Analysis code used by the pages (PV-Copilot pipeline)
 ├── assets/                  # Images, stylesheets, and client-side JavaScript
 ├── utils/                   # Shared helpers, incl. usage logging (usage_log.py, usage_db.py)
-├── dataset_review/          # Internal dataset review app (mounted at /dataset-review/)
+├── dataset_review/          # Internal dataset review app (off; ENABLE_DATASET_REVIEW=1 mounts it at /dataset-review/)
 ├── loadtest/                # Playwright load-test script
 ├── Dockerfile / Procfile    # Production container (gunicorn)
 └── requirements.txt         # Python dependencies
@@ -183,7 +183,7 @@ pvtools/
 # Running Locally
 
 ```bash
-git clone https://github.com/lbj2011/pvtools.git
+git clone https://github.com/baojiel/pvtools.git
 cd pvtools
 pip install -r requirements.txt
 python index.py              # then open http://127.0.0.1:8050

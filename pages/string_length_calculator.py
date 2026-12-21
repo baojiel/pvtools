@@ -28,6 +28,88 @@ from utils import pvtoolslib
 from utils.cross_promo import promo_bar
 
 from app import app
+import functools
+from dash import no_update
+from utils import usage_log
+
+# A nearest NSRDB point farther than this from the site gets a warning.
+_FAR_WARNING_KM = 100
+
+
+class _InputError(ValueError):
+    """Bad user input; its message is shown to the user as is."""
+
+
+def _parse_latlon(lat, lon):
+    """Return (lat, lon) as floats, or raise _InputError."""
+    try:
+        lat_f, lon_f = float(str(lat).strip()), float(str(lon).strip())
+    except (TypeError, ValueError):
+        raise _InputError('Latitude and longitude must be numbers in decimal '
+                          'degrees, e.g. 37.88 and -122.25.')
+    if not (-90 <= lat_f <= 90 and -180 <= lon_f <= 180):
+        raise _InputError('Latitude must be between -90 and 90, and longitude '
+                          'between -180 and 180.')
+    return lat_f, lon_f
+
+
+def _lookup_module(module_name):
+    """CEC parameters of a library module, or raise _InputError."""
+    if not module_name or module_name not in pvtoolslib.cec_modules:
+        raise _InputError('Please select a module in Step 2 first.')
+    return pvtoolslib.cec_modules[module_name].to_dict()
+
+
+def _module_voc(input_type, module_name, Bvoco_manual, Voco_manual):
+    """(Bvoco, Voco) from the library module or the manual entry."""
+    if input_type == 'lookup':
+        p = _lookup_module(module_name)
+        return p['beta_oc'], p['V_oc_ref']
+    try:
+        Bvoco, Voco = float(Bvoco_manual), float(Voco_manual)
+    except (TypeError, ValueError):
+        raise _InputError('Voco and Bvoco in the manual module entry must be '
+                          'numbers.')
+    if Voco == 0:
+        raise _InputError('Voco in the manual module entry cannot be zero.')
+    return Bvoco, Voco
+
+
+def _distance_km(lat1, lon1, lat2, lon2):
+    lat1, lon1, lat2, lon2 = map(np.radians, (lat1, lon1, lat2, lon2))
+    a = (np.sin((lat2 - lat1) / 2) ** 2
+         + np.cos(lat1) * np.cos(lat2) * np.sin((lon2 - lon1) / 2) ** 2)
+    return float(2 * 6371 * np.arcsin(np.sqrt(a)))
+
+
+def _input_alert(message):
+    return dbc.Alert(message, color='warning', className='mt-2 mb-0')
+
+
+def _catch_input_errors(on_error):
+    """Turn bad input into a message instead of an HTTP 500.
+
+    _InputError: its message is shown. Other ValueError/TypeError/KeyError/
+    ZeroDivisionError (usually a field that is not a number): a general
+    message is shown and the error is logged, so it still shows up in the
+    admin error table with its class name.
+    """
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except PreventUpdate:
+                raise
+            except _InputError as e:
+                return on_error(str(e))
+            except (ValueError, TypeError, KeyError, ZeroDivisionError) as e:
+                usage_log.note_error(e)
+                return on_error('Could not run with these inputs ({}). Please '
+                                'check that every field above is filled in '
+                                'with a number.'.format(e))
+        return wrapper
+    return deco
 
 # Same vector basemap as field_degradation.py (keyless CARTO positron).
 BASEMAP_STYLE = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
@@ -59,7 +141,7 @@ layout = dbc.Container([
     accordance with National Electric Code (NEC) 690.7(A) standards. 
 
     **We would highly appreciate any feedback** (praise, bug reports, 
-    suggestions, etc.). Please contact us at pvtools.lbl@gmail.com. 
+    suggestions, etc.). Please contact us at baojieli@lbl.gov. 
     
     """.replace('    ', '')
                  ),
@@ -965,16 +1047,6 @@ layout = dbc.Container([
     for photovoltaic array performance”, Solar Energy, vol 80, pp. 78-88, 2006. 
     
     """),
-    html.H2('About'),
-    html.P("""Funding was primarily provided as part of the Durable Modules 
-    Consortium (DuraMAT), an Energy Materials Network Consortium funded by 
-    the U.S. Department of Energy, Office of Energy Efficiency and Renewable 
-    Energy, Solar Energy Technologies Office. Lawrence Berkeley National 
-    Laboratory is funded by the DOE under award DE-AC02-05CH11231 """),
-    html.P('PVTOOLS version ' + pvtoolslib.__version__),
-    # html.P('vocmax version ' + vocmax.__version__),
-    html.P('Author: Todd Karin'),
-    html.P('Contact: ' + pvtoolslib.contact_email)
 ],
     # style={'columnCount': 1,
     #        'maxWidth': 1000,
@@ -1106,6 +1178,7 @@ def update_additional_safety_factor(n_clicks, module_parameter_input_type):
      State('Voco', 'value'),
      ]
 )
+@_catch_input_errors(lambda msg: [no_update, _input_alert(msg)])
 def update_output_div(n_clicks, lat, lon, module_parameter_input_type,
                       module_name, Bvoco_manual, Voco_manual):
     """
@@ -1124,22 +1197,10 @@ def update_output_div(n_clicks, lat, lon, module_parameter_input_type,
     if n_clicks == 0:
         return '2.3', 'NSRDB safety factor in percent of system Voc'
 
-    lat = float(lat)
-    lon = float(lon)
+    lat, lon = _parse_latlon(lat, lon)
+    Bvoco, Voco = _module_voc(module_parameter_input_type, module_name,
+                              Bvoco_manual, Voco_manual)
     temperature_error = vocmax.get_nsrdb_temperature_error(lat, lon)
-
-    if module_parameter_input_type == 'lookup':
-
-        module_parameters = pvtoolslib.cec_modules[module_name].to_dict()
-
-        Bvoco = module_parameters['beta_oc']
-        Voco = module_parameters['V_oc_ref']
-
-    elif module_parameter_input_type == 'manual':
-        Bvoco = float(Bvoco_manual)
-        Voco = float(Voco_manual)
-    else:
-        raise Exception('module parameter lookup type not understood')
 
     if temperature_error < 0:
         temperature_error = 0
@@ -1175,6 +1236,7 @@ def update_output_div(n_clicks, lat, lon, module_parameter_input_type,
      State('Voco', 'value'),
      ]
 )
+@_catch_input_errors(lambda msg: [no_update, _input_alert(msg), ''])
 def extreme_cold_safety_factor(n_clicks, lat, lon, module_parameter_input_type,
                                module_name, Bvoco_manual, Voco_manual):
     """
@@ -1193,22 +1255,10 @@ def extreme_cold_safety_factor(n_clicks, lat, lon, module_parameter_input_type,
     if n_clicks == 0:
         return ['0.0', 'Extreme cold safety factor in percent', '']
 
-    lat = float(lat)
-    lon = float(lon)
+    lat, lon = _parse_latlon(lat, lon)
+    Bvoco, Voco = _module_voc(module_parameter_input_type, module_name,
+                              Bvoco_manual, Voco_manual)
     temperature_error = vocmax.get_nsrdb_temperature_error(lat, lon)
-
-    if module_parameter_input_type == 'lookup':
-
-        module_parameters = pvtoolslib.cec_modules[module_name].to_dict()
-
-        Bvoco = module_parameters['beta_oc']
-        Voco = module_parameters['V_oc_ref']
-
-    elif module_parameter_input_type == 'manual':
-        Bvoco = float(Bvoco_manual)
-        Voco = float(Voco_manual)
-    else:
-        raise Exception('module parameter lookup type not understood')
 
     weather, info = get_weather_data(lat, lon)
     extreme_cold_delta_T = vocmax.calculate_mean_yearly_min_temp(
@@ -1276,6 +1326,10 @@ def sum_safety_factor(nsrdb_weather_data_safety_factor,
 def download_weather_data(n_clicks, lat, lon):
     if not n_clicks:
         raise PreventUpdate
+    try:
+        lat, lon = _parse_latlon(lat, lon)
+    except _InputError:
+        raise PreventUpdate  # the location box shows the message
 
     weather, _ = get_weather_data(lat, lon)
     return dcc.send_data_frame(
@@ -1297,15 +1351,26 @@ def update_output_div(n_clicks, lat, lon):
     if not n_clicks:
         raise PreventUpdate
 
-    # print('Finding database location')
+    try:
+        lat, lon = _parse_latlon(lat, lon)
+    except _InputError as e:
+        return html.Span(str(e), style={'color': '#b02a37'})
+
     filedata = pvtoolslib.get_s3_filename_df()
-    filedata_closest = nsrdbtools.find_closest_datafiles(float(lat), float(lon),
-                                                         filedata)
+    filedata_closest = nsrdbtools.find_closest_datafiles(lat, lon, filedata)
 
     closest_lat = np.array(filedata_closest['lat'])[0]
     closest_lon = np.array(filedata_closest['lon'])[0]
-    return 'Closest position in database is {:.3f} latitude, {:.3f} longitude'.format(
+    msg = 'Closest position in database is {:.3f} latitude, {:.3f} longitude'.format(
         closest_lat, closest_lon)
+    dist = _distance_km(lat, lon, closest_lat, closest_lon)
+    if dist > _FAR_WARNING_KM:
+        return [msg, html.Br(), html.Span(
+            'Warning: this point is {:,.0f} km from your site, which is likely '
+            'outside the NSRDB coverage. Results would use the weather at that '
+            'point and may not represent your site.'.format(dist),
+            style={'color': '#b02a37'})]
+    return msg
     # return str(n_clicks)
 
 
@@ -1600,7 +1665,8 @@ def plot_lookup_IV(module_name):
     -------
 
     """
-    # print(module_name)
+    if not module_name or module_name not in pvtoolslib.cec_modules:
+        return []  # selection cleared
     module_parameters = pvtoolslib.cec_modules[module_name].to_dict()
     module_parameters['FD'] = 1
     module_parameters['name'] = module_name
@@ -1786,6 +1852,8 @@ def get_weather_data(lat, lon):
                ],
                prevent_initial_call=True
               )
+@_catch_input_errors(lambda msg: [[_input_alert(msg)],
+                                  {'simulation-performed': False}])
 def run_simulation(n_clicks, lat, lon, module_parameter_input_type, module_name,
                    module_name_manual,
                    Voco, Bvoco, Mbvoc, n_diode, cells_in_series, FD, efficiency,
@@ -1854,6 +1922,10 @@ def run_simulation(n_clicks, lat, lon, module_parameter_input_type, module_name,
         return [
             [], {'simulation-performed':False}
         ]
+
+    _parse_latlon(lat, lon)
+    if module_parameter_input_type == 'lookup':
+        _lookup_module(module_name)
 
     all_params = {
         'lat': lat,

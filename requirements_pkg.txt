@@ -26,3 +26,18 @@ matplotlib>=3.5
 # (time-shift / DST detection).
 pvanalytics==0.2.2
 ruptures>=1.1
+
+# --- Tier 3: Solar Data Tools (power-only degradation, no irradiance) -------
+# page_supporting_files/sdt_utils.py.  solar-data-tools itself pins jupyter,
+# pykml, haversine and smart_open, which the loss factor analysis does not
+# use, so it and its three small SLAC dependencies go in with --no-deps
+# (Dockerfile):
+#     pip install --no-deps solar-data-tools==2.1.5 sig-decomp==0.3.2 qss==0.2.5 spcqe==0.3.0
+# Checked with python 3.11, numpy 1.26.4, pandas 2.0.3, scipy 1.13.1
+# (peak memory about 450 MB on 8 years of hourly data).  scs adds ~150 MB.
+cvxpy>=1.6
+clarabel>=0.9
+osqp>=0.6.2
+scs>=3.2
+qdldl>=0.1.7
+seaborn>=0.13

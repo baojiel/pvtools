@@ -197,11 +197,34 @@ def drop_duplicate_timestamps(df, mapping=None):
         return df, None
 
 
+def _downsize_blocks(index, factor, gap_factor=3.0):
+    """Block number of every row for downsize_block_mean. Row i of a run goes to
+    block floor(i / factor). A run ends at a time step longer than gap_factor x
+    the median step, so no block straddles a data gap (a block across a gap
+    would put its mean timestamp in the middle of the gap)."""
+    n = len(index)
+    pos = np.arange(n)
+    if isinstance(index, pd.DatetimeIndex) and n > 2:
+        t = index.asi8 if index.tz is None else index.tz_localize(None).asi8
+        d = np.diff(t)
+        pos_d = d[d > 0]
+        if len(pos_d):
+            gap = np.concatenate([[False], d > gap_factor * np.median(pos_d)])
+            if gap.any():
+                run = np.cumsum(gap)
+                start = np.flatnonzero(np.concatenate([[True], gap[1:]]))
+                local = pos - start[run]
+                key = run.astype(np.int64) * (n + 1) + np.floor(local / factor).astype(np.int64)
+                return pd.factorize(key)[0].astype(np.int64)
+    return np.floor(pos / factor).astype(np.int64)
+
+
 def downsize_block_mean(df, factor):
     """Average every `factor` consecutive rows into one (block averaging).
 
     Used by PV-Copilot to keep large, high-resolution records fast. Works for
-    decimal factors too: row i goes to block floor(i / factor). Numeric
+    decimal factors too: row i goes to block floor(i / factor),
+    counted afresh after every data gap so that no block straddles a gap. Numeric
     columns are averaged, other columns keep the block's first value, and
     each new timestamp is the mean time of its block (the full time span is
     kept)."""
@@ -209,7 +232,7 @@ def downsize_block_mean(df, factor):
     if not np.isfinite(factor) or factor <= 1:
         raise ValueError(f"Downsize factor must be a finite number > 1 (got {factor}).")
 
-    blocks = np.floor(np.arange(len(df)) / factor).astype(np.int64)
+    blocks = _downsize_blocks(df.index, factor)
 
     out = {}
     for col in df.columns:
@@ -563,7 +586,7 @@ def empirical_clear_sky_reference(df, irradiance_key, window_days=30, quantile=0
 def clear_sky_filter(df, irradiance_key, reference, how="", csi_threshold=0.15,
                      day_fraction=0.5, method="auto", min_irradiance=50.0,
                      return_info=False):
-    """Keep every reading of the days judged CLEAR.
+    """Remove the daytime readings that are NOT clear-sky (point by point).
 
     `reference` is the clear-sky irradiance for each reading (from
     empirical_clear_sky_reference or clear_sky_reference). Each daytime
@@ -571,14 +594,15 @@ def clear_sky_filter(df, irradiance_key, reference, how="", csi_threshold=0.15,
       "csi"  rdtools csi_filter: measured / clear-sky within `csi_threshold` of 1
       "reno" pvlib detect_clearsky (Reno & Hansen; for data at <= 15 min)
       "auto" reno for fast data, csi otherwise
-    A day is clear when at least `day_fraction` of its daytime readings are
-    clear. Returns (kept_index, removed_index[, info])."""
+    Only the cloudy daytime readings are removed; night / low-light readings
+    are left for the low-irradiance filter. `day_fraction` is accepted for
+    backward compatibility and ignored.
+    Returns (kept_index, removed_index[, info])."""
     irr = as_numeric(df[irradiance_key]).clip(lower=0, upper=1500)
-    day_fraction = float(day_fraction)
     interval = median_interval_minutes(df.index)
 
     info = {"reference": how, "method": None, "n_clear_days": 0, "n_days": 0,
-            "interval_min": interval}
+            "n_clear_points": 0, "n_daytime_points": 0, "interval_min": interval}
     empty = (df.index[:0], df.index)
     if irr.notna().sum() == 0:
         info["reference"] = "no usable irradiance"
@@ -616,17 +640,16 @@ def clear_sky_filter(df, irradiance_key, reference, how="", csi_threshold=0.15,
         ref_safe = reference.where(reference > 1.0)
         clear = csi_filter(irr, ref_safe, threshold=csi_threshold).fillna(False)
 
-    # Share of each day's daytime readings that are clear -> clear days.
     clear = clear.astype(bool) & daytime
+    info["n_clear_points"] = int(clear.sum())
+    info["n_daytime_points"] = int(daytime.sum())
     by_day_clear = clear.groupby(clear.index.normalize()).sum()
     by_day_total = daytime.groupby(daytime.index.normalize()).sum()
-    frac = (by_day_clear / by_day_total.replace(0, np.nan))
-    clear_days = set(frac.index[frac >= day_fraction])
+    info["n_days"] = int((by_day_total > 0).sum())
+    info["n_clear_days"] = int((by_day_clear > 0).sum())
 
-    info["n_days"] = int(frac.notna().sum())
-    info["n_clear_days"] = len(clear_days)
-
-    keep = pd.Series(df.index.normalize().isin(list(clear_days)), index=df.index)
+    # Point-level: drop only the cloudy daytime readings.
+    keep = (clear | ~daytime).reindex(df.index).fillna(True).astype(bool)
     result = (df.index[keep], df.index[~keep])
     return (*result, info) if return_info else result
 
@@ -710,6 +733,44 @@ def identify_outliers_iqr(df, column, iqr_multiplier=1.5):
         is_outlier = (data < q1 - iqr_multiplier * iqr) | (data > q3 + iqr_multiplier * iqr)
     is_outlier = is_outlier.fillna(False).astype(bool)
     return df.index[~is_outlier], df.index[is_outlier]
+
+
+def sun_elevation(index, latitude, solar_noon_h):
+    """Approximate solar elevation (deg) on the record's own clock, after the
+    time alignment: hour angle from the solar noon PV-Copilot found in the data
+    (irradiance-weighted mean hour of bright days) and the solar declination."""
+    idx = index.tz_localize(None) if getattr(index, "tz", None) is not None else index
+    hours = (idx.hour + idx.minute / 60.0 + idx.second / 3600.0).to_numpy(float)
+    hour_angle = np.radians((hours - solar_noon_h) * 15.0)
+    decl = np.radians(23.44) * np.sin(2 * np.pi * (284 + idx.dayofyear.to_numpy(float)) / 365.0)
+    lat = np.radians(latitude)
+    s = np.sin(lat) * np.sin(decl) + np.cos(lat) * np.cos(decl) * np.cos(hour_angle)
+    return np.degrees(np.arcsin(np.clip(s, -1, 1)))
+
+
+def apply_extra_filters(df, keep_mask, extra):
+    """The extra filters PV-Copilot chose for this record (rules + AI), replayed
+    as fixed decisions: drop the kept readings on suspected snow / frost days,
+    with the sun below the chosen elevation, and inside excluded fault periods."""
+    keep_mask = np.asarray(keep_mask, dtype=bool).copy()
+    if not extra:
+        return keep_mask
+    idx = df.index.tz_localize(None) if getattr(df.index, "tz", None) is not None else df.index
+    day = idx.normalize()
+    if extra.get("snow_days"):
+        drop = np.asarray(day.isin(pd.DatetimeIndex(extra["snow_days"])), dtype=bool)
+        print(f"snow / frost days: {int((keep_mask & drop).sum())} readings removed")
+        keep_mask &= ~drop
+    if extra.get("min_sun_elevation") is not None:
+        elev = sun_elevation(df.index, extra["latitude"], extra["solar_noon_h"])
+        drop = elev < float(extra["min_sun_elevation"])
+        print(f"sun below {extra['min_sun_elevation']} deg: {int((keep_mask & drop).sum())} readings removed")
+        keep_mask &= ~drop
+    for start, end in extra.get("fault_periods") or []:
+        drop = np.asarray((day >= pd.Timestamp(start)) & (day <= pd.Timestamp(end)), dtype=bool)
+        print(f"fault period {start} to {end}: {int((keep_mask & drop).sum())} readings removed")
+        keep_mask &= ~drop
+    return keep_mask
 
 
 def aggregate_daily(df_good, irradiance_col):

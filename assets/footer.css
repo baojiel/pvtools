@@ -3,8 +3,8 @@
     position: relative;
     overflow: hidden;
     margin-top: 0;
-    color: #c9cfe6;
-    background: linear-gradient(160deg, #0b0f24 0%, #121838 55%, #1c1748 100%);
+    color: #c7d0e0;
+    background: linear-gradient(160deg, #05080f 0%, #0a1222 55%, #0d1b33 100%);
     font-size: 14px;
 }
 /* thin brand-gradient line on top */
@@ -13,14 +13,14 @@
     position: absolute;
     top: 0; left: 0; right: 0;
     height: 3px;
-    background: linear-gradient(90deg, #3B4CC0, #5B4FC6, #8E6BD8, #3B4CC0);
+    background: linear-gradient(90deg, #1d4ed8, #3b82f6, #60a5fa, #1d4ed8);
 }
 /* soft colored glow in the corner */
 .pvt-footer-glow {
     position: absolute;
     width: 520px; height: 520px;
     right: -160px; top: -260px;
-    background: radial-gradient(circle, rgba(91, 79, 198, 0.35) 0%, rgba(91, 79, 198, 0) 70%);
+    background: radial-gradient(circle, rgba(37, 99, 235, 0.22) 0%, rgba(37, 99, 235, 0) 70%);
     pointer-events: none;
 }
 /* only vertical padding: keep Bootstrap's .container side padding = header */
@@ -41,7 +41,7 @@
     font-size: 26px;
     font-weight: 800;
     letter-spacing: 0.12em;
-    background: linear-gradient(90deg, #ffffff, #b9b0ff);
+    background: linear-gradient(90deg, #ffffff, #bfdbfe);
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
@@ -50,7 +50,7 @@
     margin: 10px 0 22px;
     max-width: 380px;
     line-height: 1.6;
-    color: #9aa3c7;
+    color: #94a3b8;
 }
 .pvt-footer-partners { display: flex; align-items: center; gap: 22px; flex-wrap: wrap; }
 .pvt-footer-partners img {
@@ -72,13 +72,13 @@
     color: #ffffff;
 }
 .pvt-footer-list { list-style: none; padding: 0; margin: 0; }
-.pvt-footer-list li { margin-bottom: 9px; color: #c9cfe6; }
+.pvt-footer-list li { margin-bottom: 9px; color: #c7d0e0; }
 
 .pvt-footer-link {
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    color: #c9cfe6;
+    color: #c7d0e0;
     text-decoration: none;
     transition: color 0.2s ease, transform 0.2s ease;
 }
@@ -108,9 +108,9 @@
     margin: 0 auto 10px;
     font-size: 12px;
     line-height: 1.6;
-    color: #7f88ad;
+    color: #7c8aa3;
 }
-.pvt-footer-copy { margin: 0; font-size: 12.5px; font-weight: 600; color: #aeb5d6; letter-spacing: 0.02em; }
+.pvt-footer-copy { margin: 0; font-size: 12.5px; font-weight: 600; color: #a9b6cc; letter-spacing: 0.02em; }
 
 /* Space between page content and the footer. Pages that paint their own
    full-width background down to the footer (PV-Copilot) opt out. */

@@ -20,6 +20,10 @@ import base64, os, json
 import os
 
 from dotenv import load_dotenv
+from page_supporting_files.pv_el_localization import (
+    build_loc_section, register_loc_callbacks)
+from page_supporting_files.llm_job_progress import (
+    progress_panel, register_job_ui, parse_json_reply)
 
 load_dotenv()
 
@@ -325,15 +329,18 @@ layout = dbc.Container([
                             className='pv-run-button'),
                 html.Div('Takes about 3–8 seconds', className='pv-hint',
                          style={'textAlign': 'center'}),
+                progress_panel('cls'),   # status · elapsed · Stop · Details
 
                 html.Div('Step 3 · Results', className='pv-step-label pv-step-results'),
-                dcc.Loading(id='loading-progress', type='default',
-                            children=html.Div(id='image-analysis-result')),
+                html.Div(id='image-analysis-result'),
             ], xs=12, lg={'size': 4, 'offset': 1}, className='mb-4'),
 
         ], className='g-5'),
 
     ], className='pv-inner'), className='pv-page'),
+
+    # ==================== EL DEFECT LOCALIZATION DEMO ====================
+    build_loc_section(),
 
     # ==================== FULL-BLEED BOTTOM BAND ====================
     html.Div(html.Div(
@@ -635,7 +642,6 @@ def analyze_image(base64_image, model="openai/gpt-5.1"):
      Output('image-content-store', 'data'),
      Output('clear-image-btn', 'style')],      # ✅ show/hide the ✕ button
     [Input('upload-image', 'contents'),
-     Input('analyze-button', 'n_clicks'),
      Input('clear-image-btn', 'n_clicks'),     # ✅ clear the selection
      Input('example1', 'n_clicks'),
      Input('example2', 'n_clicks'),
@@ -651,7 +657,7 @@ def analyze_image(base64_image, model="openai/gpt-5.1"):
     State('image-content-store', 'data'),
     State('model-selector', 'value')]     # ✅ selected model
 )
-def unified_callback(upload_content, n_clicks, clear_clicks, n1, n2, n3, n4, n5, n6, n7, n8, n9, uploaded_image, image_displayed, stored_image, selected_model):
+def unified_callback(upload_content, clear_clicks, n1, n2, n3, n4, n5, n6, n7, n8, n9, uploaded_image, image_displayed, stored_image, selected_model):
 
     trigger_id = ctx.triggered_id
 
@@ -711,50 +717,76 @@ def unified_callback(upload_content, n_clicks, clear_clicks, n1, n2, n3, n4, n5,
         stored_image = None
         clear_btn_style = {'display': 'none'}
 
-    # Case 4: Analyze clicked
-    elif trigger_id == 'analyze-button' and n_clicks > 0:
-        image_data = stored_image
-
-        if not image_displayed:
-            analysis_output = html.Div(
-                'Please select or upload an image before analyzing.',
-                style={'color': 'orange', 'fontWeight': 'bold', 'marginTop': '10px'}
-            )
-        else:
-            try:
-                _, base64_image = image_data.split(',')
-                result = analyze_image(base64_image, model=selected_model or "openai/gpt-5.1")
-
-                if not result.get("pv_image", False):
-                    not_pv_explanation = (result.get('explanation') or '').strip()
-                    analysis_output = build_warning_card(
-                        title='This does not appear to be a PV image.',
-                        summary=(not_pv_explanation
-                                 or 'Please upload a visible, EL, or IR image of a PV module/cell.'),
-                    )
-                else:
-                    analysis_output = build_result_panel(result)
-            except Exception as e:
-                err_text = str(e)
-                # Try to extract a short, user-friendly summary from the error
-                short_msg = 'The selected model could not analyze this image.'
-                lower = err_text.lower()
-                if 'image/png' in lower and 'image/jpeg' in lower:
-                    short_msg = 'The selected model is strict about image format. Try ChatGPT-5.1, or re-save your file as JPEG.'
-                elif 'no fallback model' in lower or 'model_group' in lower:
-                    short_msg = 'The selected model is not currently available on this endpoint. Try a different model.'
-                elif 'rate limit' in lower or '429' in err_text:
-                    short_msg = 'Rate limit reached. Please wait a moment and try again.'
-                elif 'timeout' in lower:
-                    short_msg = 'The request timed out. Please try again.'
-
-                analysis_output = build_warning_card(
-                    title='Analysis failed.',
-                    summary=short_msg,
-                    detail=err_text,
-                )
+    # Running the analysis is handled by register_job_ui below (background job
+    # with progress, elapsed time and a Stop button).
 
     return status_msg, image_display, analysis_output, thumbnails, image_displayed, stored_image, clear_btn_style
+
+
+# EL defect-localization demo (layout built by build_loc_section above)
+register_loc_callbacks(app, client, build_warning_card)
+
+
+# -----------------------------------------------------------------------------
+# Classification demo: run in the background with a progress line
+# -----------------------------------------------------------------------------
+CLS_MODEL_NAMES = {
+    'openai/gpt-5.1': 'ChatGPT-5.1',
+    'google/gemini-2.5-flash': 'Gemini 2.5 Flash',
+    'anthropic/claude-opus-4-7': 'Claude Opus 4.7',
+}
+
+
+def _cls_postprocess(text, finish):
+    result = parse_json_reply(text)
+    if not result.get('pv_image', False):
+        return result, ['The model says this is not a PV image'], 'Done · not a PV image'
+    probs = result.get('probabilities') or {}
+    if not probs:
+        return result, ['Warning: no probabilities in the reply'], 'Done'
+    top = max(probs, key=lambda k: float(probs[k]))
+    label = CATEGORY_LABELS.get(top, top.replace('_', ' ').title())
+    return (result,
+            [f'Result: {result.get("pv_image_type")} image, {top} {float(probs[top]):.2f}'],
+            f'Done · {label} {float(probs[top]) * 100:.0f}%')
+
+
+def _cls_make_request(stored_image, image_displayed, selected_model):
+    if not image_displayed or not stored_image:
+        return html.Div('Please select or upload an image before analyzing.',
+                        style={'color': 'orange', 'fontWeight': 'bold', 'marginTop': '10px'})
+    model = selected_model or 'openai/gpt-5.1'
+    b64 = stored_image.split(',', 1)[-1]
+    return {
+        'model': model, 'model_name': CLS_MODEL_NAMES.get(model, model),
+        'prompt': question,
+        'data_uri': f'data:{_sniff_image_mime(b64)};base64,{b64}',
+        'image_label': 'the image', 'max_tokens': 2000,
+        'postprocess': _cls_postprocess, 'fast_model_hint': 'Gemini 2.5 Flash',
+    }
+
+
+def _cls_render_done(job):
+    result = job['result']
+    if not result.get('pv_image', False):
+        return build_warning_card(
+            title='This does not appear to be a PV image.',
+            summary=((result.get('explanation') or '').strip()
+                     or 'Please upload a visible, EL, or IR image of a PV module/cell.'))
+    return build_result_panel(result)
+
+
+register_job_ui(
+    app, prefix='cls', client=client,
+    run_input=Input('analyze-button', 'n_clicks'),
+    states=[State('image-content-store', 'data'), State('image-display-flag', 'data'),
+            State('model-selector', 'value')],
+    make_request=_cls_make_request,
+    render_done=_cls_render_done,
+    warning_card=build_warning_card,
+    result_id='image-analysis-result',
+    reset_inputs=[Input('image-content-store', 'data')],   # new / cleared image stops the run
+)
 
 
 if __name__ == '__main__':

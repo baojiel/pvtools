@@ -7,6 +7,12 @@ from collections import defaultdict, deque
 from dash import Dash, html, dcc
 import dash_bootstrap_components as dbc
 from flask import request, abort
+from urllib.parse import quote as _urlquote
+
+# Load .env (AWS S3 keys, API keys) into os.environ at startup so boto3
+# and other libs pick them up. Harmless in prod where vars come from the host.
+from dotenv import load_dotenv
+load_dotenv()
 
 # ----------------------------
 # Create Dash app
@@ -28,6 +34,11 @@ app = Dash(
 )
 
 server = app.server
+
+# Per-visitor error log (PV-Copilot "Error log" window): records unhandled
+# callback exceptions; handled ones are recorded via usage_log.note_error.
+from utils import error_log as _error_log
+_error_log.install(server)
 server.secret_key = os.environ.get("secret_key", "secret")
 
 # Allow callbacks before layout
@@ -147,6 +158,18 @@ def identify_browser(response):
     return response
 
 
+@server.after_request
+def no_cache_unversioned_chunks(response):
+    """Dash's lazy-loaded chunks (dcc/async-graph.js, async-dropdown.js, ...) have no version in their
+    URL. If a CDN (Cloudflare) keeps an old copy after a Dash upgrade, it no longer matches the new
+    main bundle and every dcc.Graph fails to render. Tell caches to revalidate these files."""
+    p = request.path
+    if p.startswith("/_dash-component-suites/") and "/async-" in p:
+        response.headers["Cache-Control"] = "no-cache, max-age=0, must-revalidate"
+        response.headers["CDN-Cache-Control"] = "no-store"
+    return response
+
+
 # ----------------------------
 # robots.txt
 # ----------------------------
@@ -194,12 +217,70 @@ ga_script = f"""
 
 
 # ----------------------------
+# Cache-bust Dash's lazy-loaded chunks
+# ----------------------------
+# dcc/async-graph.js, async-dropdown.js ... are requested WITHOUT a version in the URL, so after a
+# Dash upgrade a CDN (Cloudflare) can keep serving the old chunk, which no longer matches the new
+# main bundle -> every dcc.Graph / dcc.Dropdown fails to render. This tiny script appends a
+# per-deploy query string to those chunk URLs (a new cache key), so no manual CDN purge is needed.
+import dash as _dash
+_CHUNK_TOKEN = f"{_dash.__version__}-{int(time.time())}"
+chunk_bust_script = """
+<script>
+(function () {
+  var TOKEN = "%s";
+  function fix(el) {
+    try {
+      if (el && el.tagName === "SCRIPT" && el.src &&
+          el.src.indexOf("/_dash-component-suites/") !== -1 && /\/async-[^\/]*\.js$/.test(el.src.split("?")[0]) &&
+          el.src.indexOf("cb=") === -1) {
+        el.src = el.src + (el.src.indexOf("?") === -1 ? "?" : "&") + "cb=" + TOKEN;
+      }
+    } catch (e) {}
+    return el;
+  }
+  var ap = Node.prototype.appendChild, ib = Node.prototype.insertBefore;
+  Node.prototype.appendChild = function (el) { return ap.call(this, fix(el)); };
+  Node.prototype.insertBefore = function (el, ref) { return ib.call(this, fix(el), ref); };
+})();
+</script>
+""" % _CHUNK_TOKEN
+
+# ----------------------------
+# Canonical URL
+# ----------------------------
+# Every page gets <link rel="canonical"> without the query string, so links
+# like /field-degradation?from=string-length (cross-promo bar) are not treated
+# by search engines as separate duplicate pages.
+CANONICAL_ORIGIN = "https://pvtools.lbl.gov"
+_interpolate_index = app.interpolate_index
+
+
+def _interpolate_index_with_canonical(**kwargs):
+    try:
+        path = request.path.rstrip("/") or "/"
+        if path == "/home":
+            path = "/"
+        path = _urlquote(path)  # request.path is user-controlled
+        kwargs["metas"] = (
+            kwargs.get("metas", "")
+            + f'\n        <link rel="canonical" href="{CANONICAL_ORIGIN}{path}">'
+        )
+    except Exception:
+        pass
+    return _interpolate_index(**kwargs)
+
+
+app.interpolate_index = _interpolate_index_with_canonical
+
+# ----------------------------
 # Custom index HTML
 # ----------------------------
 app.index_string = f"""
 <!DOCTYPE html>
 <html>
     <head>
+        {chunk_bust_script}
         {{%metas%}}
         <title>{{%title%}}</title>
         {{%favicon%}}

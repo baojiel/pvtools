@@ -32,7 +32,9 @@ COPY requirements.txt requirements_pkg.txt ./
 # requirements_pkg.txt = PV-Copilot package-backed analysis (analysis_utils_pkg.py); rdtools 2.1.8
 # goes in with --no-deps so it does not pull the 190 MB xgboost wheel (xgboost-cpu instead).
 RUN pip install --prefix=/install --no-cache-dir -r requirements.txt -r requirements_pkg.txt && \
-    pip install --prefix=/install --no-cache-dir --no-deps rdtools==2.1.8
+    pip install --prefix=/install --no-cache-dir --no-deps rdtools==2.1.8 && \
+    pip install --prefix=/install --no-cache-dir --no-deps \
+        solar-data-tools==2.1.5 sig-decomp==0.3.2 qss==0.2.5 spcqe==0.3.0
 
 
 # ===============================================================

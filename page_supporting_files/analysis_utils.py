@@ -16,6 +16,7 @@ import traceback
 from dotenv import load_dotenv
 import numpy as np
 import re
+from page_supporting_files import naming_rules as _nr
 from sklearn.linear_model import LinearRegression
 from statsmodels.tsa.holtwinters import ExponentialSmoothing
 from statsmodels.tsa.statespace.sarimax import SARIMAX
@@ -25,7 +26,7 @@ import time
 
 load_dotenv(override=True)
 
-cborg_API_KEY = os.getenv("cborg_api_key")
+cborg_API_KEY = os.getenv("CBORG_API_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
 # --- Configuration (from your prompt) ---
@@ -38,13 +39,131 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 #     api_key= OPENAI_API_KEY
 # )
 
-client = openai.OpenAI(
-    api_key= OPENAI_API_KEY
-)
+# --- LLM clients (2026-11-22: default switched to Claude Haiku 5.5) ----------
+# All clients use the OpenAI SDK; Anthropic via its OpenAI-compatible endpoint.
+#   openai_client     OpenAI (OPENAI_API_KEY)      -> GPT_MODEL, the fallback.
+#   anthropic_client  Anthropic (ANTHROPIC_API_KEY) -> HAIKU_MODEL / OPUS_MODEL.
+#   client            the DEFAULT client for PV Copilot (column mapping, AI
+#                     diagnosis, chat, code-export rewrite): Anthropic when
+#                     ANTHROPIC_API_KEY is set, else OpenAI.
+#   llm_client        client for the optional Opus choice (Anthropic, else CBorg,
+#                     which only accepts LBL / authorized IPs).
+openai_client = openai.OpenAI(api_key=OPENAI_API_KEY or "missing")
 
-# Model used for column identification. (Kept as a constant so parse_contents
-# and any future caller reference one place.)
-LLM_MODEL = "gpt-5.4-mini"
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
+anthropic_client = (openai.OpenAI(api_key=ANTHROPIC_API_KEY,
+                                  base_url="https://api.anthropic.com/v1/")
+                    if ANTHROPIC_API_KEY else None)
+
+if anthropic_client is not None:
+    llm_client = anthropic_client
+    OPUS_PROVIDER = "Anthropic API"
+else:
+    llm_client = openai.OpenAI(api_key=cborg_API_KEY or "missing",
+                               base_url="https://api.cborg.lbl.gov")
+    OPUS_PROVIDER = "LBNL CBorg"
+
+# Models:
+#   HAIKU_MODEL  default for everything when the Anthropic key is set
+#                ($0.10 / $0.50 per M tokens, vs GPT-5.4 mini $0.75 / $4.50).
+#   GPT_MODEL    default if there is no Anthropic key; also the fallback when a
+#                Claude call fails (connection / auth / bad request).
+#   OPUS_MODEL   optional for column mapping + AI diagnosis, picked with the
+#                page's AI-model menu (utils.llm_choice).
+HAIKU_MODEL = "claude-haiku-5-5"
+GPT_MODEL = "gpt-5.4-mini"
+OPUS_MODEL = "claude-opus-5-5"
+
+if anthropic_client is not None:
+    client, FAST_MODEL, FAST_PROVIDER = anthropic_client, HAIKU_MODEL, "Anthropic API"
+else:
+    client, FAST_MODEL, FAST_PROVIDER = openai_client, GPT_MODEL, "OpenAI"
+LLM_MODEL = FAST_MODEL        # kept for older imports
+
+# Errors after which a Claude call is retried once on GPT_MODEL.
+_FALLBACK_ERRORS = (openai.APIConnectionError, openai.AuthenticationError,
+                    openai.PermissionDeniedError, openai.NotFoundError,
+                    openai.BadRequestError, openai.RateLimitError,
+                    openai.InternalServerError, openai.APITimeoutError)
+# llm_create leaves 400s to its caller (column mapping retries without
+# temperature/seed on a 400 before giving up on the model).
+_FALLBACK_ERRORS_NO400 = tuple(e for e in _FALLBACK_ERRORS if e is not openai.BadRequestError)
+
+
+def _model_kwargs(model, kwargs):
+    """Adjust request params per model (tested 2026-11-22):
+    Claude 5.5 models reject `temperature` (400) and ignore `seed`, so both are
+    dropped; Haiku runs with extended thinking OFF (~1 s instead of ~3 s per
+    column mapping, same answers on the 23 validation systems)."""
+    if model.startswith("claude"):
+        for k in ("temperature", "seed", "reasoning_effort"):
+            kwargs.pop(k, None)
+        if model == HAIKU_MODEL:
+            kwargs.setdefault("extra_body", {"thinking": {"type": "disabled"}})
+    return kwargs
+
+
+def active_llm():
+    """(client, model, tag) for column mapping / AI diagnosis, per the user's
+    toggle. tag is "gpt" (= the default fast model, Haiku) or "opus"."""
+    try:
+        from utils import llm_choice
+        choice = llm_choice.get_choice()
+    except Exception:
+        choice = "gpt"
+    if choice == "opus":
+        return llm_client, OPUS_MODEL, "opus"
+    return client, FAST_MODEL, "gpt"
+
+
+def fast_create(messages, where="LLM call", timeout=None, **kwargs):
+    """chat.completions.create on the default fast model (Haiku). If the Claude
+    call fails, retry once with GPT-5.4 mini. Returns the response."""
+    cli = client.with_options(timeout=timeout) if timeout else client
+    gpt_kwargs = dict(kwargs)
+    kwargs = _model_kwargs(FAST_MODEL, dict(kwargs))
+    try:
+        return cli.chat.completions.create(model=FAST_MODEL, messages=messages, **kwargs)
+    except _FALLBACK_ERRORS as e:
+        if client is openai_client:
+            raise
+        try:
+            from utils import error_log
+            error_log.record(f"{where}: {FAST_MODEL} unavailable, used {GPT_MODEL} instead", e)
+        except Exception:
+            pass
+        print(f"[llm] {where}: {FAST_MODEL} unavailable ({type(e).__name__}), "
+              f"falling back to {GPT_MODEL}", flush=True)
+        cli2 = openai_client.with_options(timeout=timeout) if timeout else openai_client
+        return cli2.chat.completions.create(model=GPT_MODEL, messages=messages, **gpt_kwargs)
+
+
+def llm_create(messages, where="LLM call", **kwargs):
+    """chat.completions.create with the user's chosen model. If a Claude model
+    can't be reached or rejects the request, retry once with GPT-5.4 mini and
+    note it in the Run log. Returns (response, model_used)."""
+    cli, model, tag = active_llm()
+    provider = OPUS_PROVIDER if tag == "opus" else FAST_PROVIDER
+    gpt_kwargs = dict(kwargs)
+    kwargs = _model_kwargs(model, dict(kwargs))
+    try:
+        _t0 = time.time()
+        resp = cli.chat.completions.create(model=model, messages=messages, **kwargs)
+        print(f"[llm] {where}: {model} via {provider} ({time.time() - _t0:.1f} s)", flush=True)
+        return resp, model
+    except _FALLBACK_ERRORS_NO400 as e:
+        if cli is openai_client:
+            raise
+        try:
+            from utils import error_log
+            error_log.record(f"{where}: {model} unavailable, used {GPT_MODEL} instead", e)
+        except Exception:
+            pass
+        print(f"[llm] {where}: {model} via {provider} unavailable ({type(e).__name__}), "
+              f"falling back to {GPT_MODEL}", flush=True)
+        return openai_client.chat.completions.create(model=GPT_MODEL, messages=messages,
+                                                     **gpt_kwargs), GPT_MODEL
+
 
 # ---------------------------------------------------------------------------
 # Deterministic LLM column-identification cache.
@@ -120,6 +239,44 @@ MIN_VALID_POINTS = 10       # absolute floor: fewer real values than this -> dro
 # Min plausible irradiance peak (95th pct, W/m^2). Below this the column is the
 # wrong units / a dead sensor, so we ignore it rather than void every row.
 MIN_IRRADIANCE_PEAK = 50.0
+# Dataset-specific naming hints for NREL PVDAQ exports (Fronius / Campbell
+# logger names, written from the PVDAQ test systems). OFF by default: they are
+# dataset-specific answers; turn on only to measure a dataset-adapted upper bound.
+PVDAQ_HINTS = False
+PROMPT_STYLE = "full"
+# Verification layer (after the LLM, deterministic): the name rules of naming_rules.py
+# (exclusions, unit-symbol power, obvious-name fill, POA first, power name scan,
+# system-level first) AND the data checks of data_checks.py (what the values say:
+# a flat column is a voltage not power, a counter is energy, POA vs GHI from the
+# seasonal P/G ratio, module vs air / inverter temperature) AND the basic data
+# screening (drop columns that are too sparse, constant, or not in W/m^2). One
+# switch: True in the product, False only to benchmark the LLM alone (then the
+# LLM's first listed column that exists is used as is).
+VERIFY = True
+# Data-quality screening: drop columns that are too sparse, constant, or not in
+# W/m^2, and data-quality tests inside the checks (coverage, power vs irradiance).
+# Always on in the product. Off for the column-IDENTIFICATION benchmark, where a
+# column must not be dropped just because its data are bad.
+QUALITY_SCREEN = True
+_PVDAQ_HINTS_TEXT = """
+    PVDAQ / LOGGER-SPECIFIC HINTS (NREL PVDAQ naming conventions):
+      * 'PPV' (e.g. PPV_avg) is NOT DC power and NOT DC voltage: in these exports
+        it is the AC (grid) voltage -- list it under AC Voltage only.
+        W_avg / W_n_avg are AC power; A_avg is AC current (no DC marker).
+      * Shunt power (ShuntPDC_*) is NOT DC power; use the inverter DC power
+        (e.g. InvPDC_kW_Avg).
+      * A string current (String*Current*) is NOT DC current.
+      * A battery voltage / current is NOT DC voltage / current.
+      * If a voltage / current is not specified as DC, it is NOT DC voltage /
+        current; if no other column explicitly is DC voltage / current, inverter
+        INPUT voltage / current counts as DC.
+      * Reference-cell irradiance (RefCell*) is Irradiance POA. Only when NO
+        column name contains poa / tilt / plane / RefCell, a generic irradiance
+        name (e.g. IntSolIrrad) is the plane-of-array irradiance. Never use this
+        for gh_* / ghi / global horizontal / direct normal / diffuse / albedo.
+      * Energy columns (Wh_sum, Wh_n_sum, WHTotal, *_kWh_*) and VATotal are NOT
+        power; RTW is AC power.
+"""
 
 
 # A per-device channel names a specific inverter / mppt / string / combiner /
@@ -181,6 +338,13 @@ def _best_by_data(df, cols):
 
     Returns (best_col_or_None, viable_cols).
     """
+    if not (VERIFY and QUALITY_SCREEN):   # no data-quality screening: every listed column that exists
+        viable = [c for c in dict.fromkeys(cols or []) if c in df.columns]
+        if not viable:
+            return None, []
+        order = {c: i for i, c in enumerate(cols)}
+        best = min(viable, key=lambda c: (_is_device_level(c) if VERIFY else 0, order.get(c, 1 << 30)))
+        return best, viable
     total = len(df)
     viable, stats = [], {}
     for c in cols or []:
@@ -200,12 +364,14 @@ def _best_by_data(df, cols):
         stats[c] = (non_null, float(s.var(skipna=True) or 0.0))
     if not viable:
         return None, []
+    # Basic data check REMOVES unusable columns only (too sparse, constant, see above);
+    # it does not rank by data. Among the usable ones: system-level before per-device
+    # (a name rule, only with VERIFY), then the candidates' listed order (LLM first).
+    # Choosing between usable columns by physics is the job of data_checks.py.
     order = {c: i for i, c in enumerate(cols)}
     best = min(viable, key=lambda c: (
-        _is_device_level(c),        # False(0) = system-level sorts first
-        -stats[c][0],               # more non-null first
-        -stats[c][1],               # higher variance first
-        order.get(c, 1 << 30),      # then the candidate's listed order
+        _is_device_level(c) if VERIFY else 0,
+        order.get(c, 1 << 30),
     ))
     return best, viable
 
@@ -216,7 +382,7 @@ def _best_by_data(df, cols):
 # 'power'/'pwr' or a p-symbol token (pdc, p_dc, pmp, ppv, p_array, ...); it's AC
 # if it carries an AC/output/grid marker, otherwise DC.
 _POWER_NAME_RE = re.compile(
-    r'power|pwr|(?:^|[^a-z])p_?(?:dc|ac|mpp?|pv|out|in|array|string)(?:[^a-z]|$)',
+    r'power|pwr|(?:^|[^a-z])(?:p_?(?:dc|ac|mpp?|out|in|array|string)|p_pv)(?:[^a-z]|$)',
     re.I)
 _AC_MARKER_RE = re.compile(r'(?:^|[^a-z])ac(?:[^a-z]|$)|out|grid|phase', re.I)
 # Unambiguous DC-side markers: a "dc" token, or the inverter INPUT side
@@ -251,15 +417,28 @@ def _drop_wrong_side(cols, want):
     `ac_power` under a DC role — such a column must never be selected for, or
     offered as an alternative under, the wrong side. Names with no clear side
     marker (or an ambiguous one) are always kept."""
+    if not VERIFY:
+        return list(cols or [])
     opp = "ac" if want == "dc" else "dc"
     return [c for c in (cols or []) if _name_side(c) != opp]
+
+
+# Name rules live in naming_rules.py (one list for prompt + code); thin wrappers here.
+def _not_power(col):
+    return VERIFY and _nr.not_power(col)
+
+
+def _fill_obvious_names(cands, columns):
+    return _nr.clean_candidates(cands, columns) if VERIFY else dict(cands or {})
 
 
 def _scan_power_names(df):
     """Return (dc_power_cols, ac_power_cols) found purely by column name."""
     dc, ac = [], []
+    if not VERIFY:
+        return dc, ac
     for c in df.columns:
-        if not _POWER_NAME_RE.search(str(c)):
+        if not (_POWER_NAME_RE.search(str(c)) or _nr.unit_power(c)) or _not_power(c):
             continue
         (ac if _AC_MARKER_RE.search(str(c)) else dc).append(c)
     return dc, ac
@@ -374,12 +553,35 @@ def _looks_like_time(series, sample=20, min_frac=0.8):
 # Read data
 # ================================
 
+def _downsize_blocks(index, factor, gap_factor=3.0):
+    """Block number of every row for downsize_block_mean. Row i of a run goes to
+    block floor(i / factor). A run ends at a time step longer than gap_factor x
+    the median step, so no block straddles a data gap (a block across a gap
+    would put its mean timestamp in the middle of the gap)."""
+    n = len(index)
+    pos = np.arange(n)
+    if isinstance(index, pd.DatetimeIndex) and n > 2:
+        t = index.asi8 if index.tz is None else index.tz_localize(None).asi8
+        d = np.diff(t)
+        pos_d = d[d > 0]
+        if len(pos_d):
+            gap = np.concatenate([[False], d > gap_factor * np.median(pos_d)])
+            if gap.any():
+                run = np.cumsum(gap)
+                start = np.flatnonzero(np.concatenate([[True], gap[1:]]))
+                local = pos - start[run]
+                key = run.astype(np.int64) * (n + 1) + np.floor(local / factor).astype(np.int64)
+                return pd.factorize(key)[0].astype(np.int64)
+    return np.floor(pos / factor).astype(np.int64)
+
+
 def downsize_block_mean(df, factor):
     """
     Downsize df by averaging blocks of `factor` sequential rows.
 
     Works for any factor > 1, including decimals: row i is assigned to block
-    floor(i / factor), so a 2.5x downsize alternates between 2-row and 3-row
+    floor(i / factor) (counted afresh after every data gap, so
+    no block straddles a gap), so a 2.5x downsize alternates between 2-row and 3-row
     blocks and still lands within one row of len(df)/2.5 overall. Numeric
     columns take the block mean; non-numeric columns keep the block's first
     value; a DatetimeIndex is averaged too, so each output timestamp sits at
@@ -392,7 +594,7 @@ def downsize_block_mean(df, factor):
     if not np.isfinite(factor) or factor <= 1:
         raise ValueError(f"Downsize factor must be a finite number > 1 (got {factor}).")
 
-    blocks = np.floor(np.arange(len(df)) / factor).astype(np.int64)
+    blocks = _downsize_blocks(df.index, factor)
 
     out = {}
     for col in df.columns:
@@ -573,12 +775,12 @@ def parse_contents(contents=None, filename=None, df=None, progress=None):
     {colnames}
 
     For each physical quantity below, list the columns that could represent it,
-    best match first, AT MOST 3 per quantity (empty list if none match):
+    best match first, ALL matching columns (empty list if none match):
     {', '.join(llm_roles)}.
 
-    List more than one only when a file genuinely has several channels for the
-    same quantity (per inverter / string / MPPT); otherwise a single best match
-    is fine. Keep DC and AC strictly separate (see rules below). Irradiance,
+    List more than one when a file genuinely has several channels for the
+    same quantity (per inverter / string / MPPT) -- then list every one of them;
+    otherwise a single best match is fine. Keep DC and AC strictly separate (see rules below). Irradiance,
     Module temperature, and Time have no AC/DC distinction. Be concise.
 
     =======================================================================
@@ -613,21 +815,22 @@ def parse_contents(contents=None, filename=None, df=None, progress=None):
 
     Real-world column-name patterns to recognise as DC Current:
         i_dc, idc, I_DC, Idc, dccurr, dc_curr, dc_current, i_mp, imp,
-        i_mpp, impp, i_pv, ipv, i_array, i_string,
+        i_mpp, impp, i_pv, ipv, i_array,
         inv1_input_current, inv_input_current, inv1_i_in, inv1_iin,
-        inverter1_dc_current, dc_in_current, mppt1_current, I_pos_neg,
-        string_current.
+        inverter1_dc_current, dc_in_current, mppt1_current, I_pos_neg.
 
     Real-world column-name patterns to recognise as DC Power:
-        p_dc, pdc, dc_power, P_DC, Pdc, p_mp, pmp, pmpp, p_pv, ppv,
+        p_dc, pdc, dc_power, P_DC, Pdc, p_mp, pmp, pmpp, p_pv,
         p_array, p_string, inv1_input_power, inv1_dc_power,
         inverter1_dc_power, mppt_power, panel_power, string_power.
 
     IMPORTANT — DO NOT MISS POWER. A column whose name contains "power" (or
-    "pwr", or a p-symbol like pdc/p_dc/pmp/ppv) is a POWER column and MUST be
+    "pwr", or a p-symbol like pdc/p_dc/pmp) is a POWER column and MUST be
     listed under DC Power (or AC Power if it carries an AC/output/grid marker).
     Never leave DC Power empty when such a column exists. This is the single
     most important quantity — err toward including a plausible power column.
+    Exceptions (see GENERAL RULES below): energy columns, apparent / reactive
+    power and power factor are NOT power; prefer a system total over parts.
 
     AC columns (output / grid / inverter output) belong under the AC roles
     (AC Power / AC Voltage / AC Current) -- list them there, NOT under the DC
@@ -643,6 +846,8 @@ def parse_contents(contents=None, filename=None, df=None, progress=None):
         cell_temperature, t_cell, tcell, panel_temp, back_of_module,
         BOM, module_temp_C, mod_T, T_pv, temperature_module.
 
+{_PVDAQ_HINTS_TEXT if PVDAQ_HINTS else ''}
+{_nr.GENERAL_RULES_TEXT}
     =======================================================================
     DECISION RULES (apply IN THIS ORDER)
     =======================================================================
@@ -674,12 +879,15 @@ def parse_contents(contents=None, filename=None, df=None, progress=None):
     5) DON'T GUESS THE QUANTITY TYPE. If you genuinely cannot tell what a column
        is, leave it out. But DO list every column you ARE confident matches a
        role -- multiple matches are expected and wanted.
+       List ALL of them, however many (e.g. inv1_dc_voltage ... inv9_dc_voltage,
+       module_temp_1 ... module_temp_13) -- never stop at two or three.
 
     =======================================================================
     OUTPUT FORMAT
     =======================================================================
 
-    Return ONLY a JSON object — no prose, no markdown fences. Each value is a
+    Return ONLY a JSON object — no prose, no markdown fences, written on ONE
+    line with no indentation or line breaks (minified). Each value is a
     list of matching column names, best match first (use [] if none match):
 
     {{
@@ -707,7 +915,15 @@ def parse_contents(contents=None, filename=None, df=None, progress=None):
         # NOT enough (the gateway doesn't honor the seed), so the cache is what
         # guarantees the same file maps the same way every run.
         _p("Identifying data columns…")
-        cache_key = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+        # One cache per model, so switching the toggle really asks the other
+        # model (the GPT key stays as before -> existing cache entries reused).
+        _llm_tag = active_llm()[2]
+        # GPT-5.4 mini keeps the original (unprefixed) key; Opus keeps "opus|";
+        # any other default model (e.g. Haiku) gets its own entries.
+        _pfx = ("opus" if _llm_tag == "opus"
+                else ("" if FAST_MODEL == GPT_MODEL else FAST_MODEL))
+        cache_key = hashlib.sha256(
+            (f"{_pfx}|{prompt}" if _pfx else prompt).encode("utf-8")).hexdigest()
         raw_candidates = _llm_cache_get(cache_key)
         # Only SAVE the mapping once the dataset is confirmed GOOD downstream.
         # On a miss we hold the freshly-identified result "pending" and let the
@@ -719,27 +935,35 @@ def parse_contents(contents=None, filename=None, df=None, progress=None):
             _p("Asking AI to identify your columns…")
             # Call LLM. Pin temperature=0 + a fixed seed (best-effort determinism).
             # Some models reject these params -- fall back to a plain call if so.
+            _msgs = [{"role": "user", "content": prompt}]
             try:
-                response = client.chat.completions.create(
-                    model=LLM_MODEL,
-                    messages=[{"role": "user", "content": prompt}],
-                    temperature=0,
-                    seed=0,
-                )
+                response, _used_model = llm_create(_msgs, where="Column mapping",
+                                                   temperature=0, seed=0)
             except (openai.BadRequestError, openai.UnprocessableEntityError):
                 # Only retry without the params when the model REJECTS them (a 4xx).
                 # A timeout / connection / rate-limit error must NOT trigger a second
                 # full call here -- that would stack another timeout on top.
-                response = client.chat.completions.create(
-                    model=LLM_MODEL,
-                    messages=[{"role": "user", "content": prompt}],
-                )
+                response, _used_model = llm_create(_msgs, where="Column mapping")
 
-            res_text = response.choices[0].message.content.strip()
-            cleaned = res_text.lstrip("`").lstrip("json").rstrip("`")
-            result = json.loads(cleaned)
+            res_text = (response.choices[0].message.content or "").strip()
+            # Models differ in how they wrap the JSON (bare, ```json fences, or
+            # a sentence before/after it) -- take the outermost {...} block.
+            _m = re.search(r"\{.*\}", res_text, re.S)
+            if not _m:
+                print(f"[column-mapping] {_used_model} returned no JSON: {res_text[:500]!r}",
+                      flush=True)
+                raise ValueError(f"the AI model returned no JSON ({res_text[:120]!r})")
+            try:
+                result = json.loads(_m.group(0))
+            except json.JSONDecodeError:
+                print(f"[column-mapping] {_used_model} returned invalid JSON: {res_text[:500]!r}",
+                      flush=True)
+                raise
             raw_candidates = result.get("candidates", {}) or {}
             # NOTE: deliberately NOT saved here -- see commit_llm_cache().
+
+        _llm_raw = raw_candidates
+        raw_candidates = _fill_obvious_names(dict(raw_candidates or {}), df.columns)
 
         def _cands(role):
             """Candidate column names the LLM proposed for a role (best-first),
@@ -895,10 +1119,13 @@ def parse_contents(contents=None, filename=None, df=None, progress=None):
         # deterministic scan (which is already side-correct). This is what stops
         # an LLM-listed `ac_power` from surfacing under DC Power (selected or as
         # an "also detected" alternative), and vice versa.
-        dc_p_cands = list(dict.fromkeys(
-            _drop_wrong_side(_cands("DC Power"), "dc") + scan_dc_p))
-        ac_p_cands = list(dict.fromkeys(
-            _drop_wrong_side(_cands("AC Power"), "ac") + scan_ac_p))
+        dc_p_cands = [c for c in dict.fromkeys(
+            _drop_wrong_side(_cands("DC Power"), "dc") + scan_dc_p) if not _not_power(c)]
+        ac_p_cands = [c for c in dict.fromkeys(
+            _drop_wrong_side(_cands("AC Power"), "ac") + scan_ac_p) if not _not_power(c)]
+        if any(_not_power(c) for c in _cands("DC Power") + _cands("AC Power")):
+            mapping_notes.append("Energy / apparent-power / power-factor columns were not used "
+                                 "as power (they are not real power).")
 
         def _compute_power(side):
             df["computed_dc_power"] = (pd.to_numeric(df[v_col], errors="coerce")
@@ -907,8 +1134,12 @@ def parse_contents(contents=None, filename=None, df=None, progress=None):
 
         p_col, p_side = None, None
 
-        # 1) strict DC direct
-        best_dc_p, viable_dc_p = _best_by_data(df, dc_p_cands)
+        # 1) strict DC direct. The LLM's own DC candidates come first; columns found
+        # only by the name scan are a fallback (used when none of the LLM's work).
+        _llm_dc = [c for c in dc_p_cands if c in _cands("DC Power")]
+        best_dc_p, viable_dc_p = _best_by_data(df, _llm_dc)
+        if not best_dc_p:
+            best_dc_p, viable_dc_p = _best_by_data(df, dc_p_cands)
         if best_dc_p:
             p_col, p_side = best_dc_p, "dc"
             _ambiguity_note("DC Power", best_dc_p, viable_dc_p)
@@ -988,16 +1219,23 @@ def parse_contents(contents=None, filename=None, df=None, progress=None):
             return pd.to_numeric(df[c], errors="coerce").quantile(0.95)
 
         def _wm2_ok(c):
+            if not (VERIFY and QUALITY_SCREEN):   # no unit screening
+                return c in df.columns
             return c in df.columns and np.isfinite(_irr_peak(c)) and _irr_peak(c) >= MIN_IRRADIANCE_PEAK
 
         # Consider EVERY irradiance column -- the LLM's candidates plus a scan of
         # all irradiance-named columns -- but keep only the ones actually in W/m^2.
         # Pick the one with the most data; the ambiguity warning then offers ONLY
         # the other VALID columns as alternatives (never the mis-scaled ones).
-        irr_named = [c for c in df.columns if _IRR_NAME_RE.search(str(c))]
+        irr_named = [c for c in df.columns if _IRR_NAME_RE.search(str(c))] if VERIFY else []
         all_irr = list(dict.fromkeys([c for c in _cands("Irradiance") if c in df.columns]
                                      + irr_named))
         valid_irr = [c for c in all_irr if _wm2_ok(c)]
+        # Prefer plane-of-array: drop horizontal / direct / diffuse / albedo
+        # sensors whenever at least one other valid irradiance column exists.
+        _in_plane = [c for c in valid_irr if not _nr.not_poa(c)]
+        if VERIFY and _in_plane:
+            valid_irr = _in_plane
         irr_col, irr_viable = _best_by_data(df, valid_irr)
 
         if irr_col is not None:
@@ -1030,6 +1268,20 @@ def parse_contents(contents=None, filename=None, df=None, progress=None):
                 mapping_notes.append(
                     f"Module temperature column '{lb}' {reason} — kept anyway; "
                     f"temperature correction may be approximate.")
+
+        if VERIFY:
+            from page_supporting_files import data_checks as _dc
+            _dc.QUALITY = QUALITY_SCREEN
+            _chk = _dc.refine(
+                df, dc_p_cands + ac_p_cands, p_col, all_irr, irr_col,
+                list(dict.fromkeys(_cands("Module temperature") + _dc.temp_name_candidates(df))),
+                temp_col, wm2_ok=_wm2_ok)
+            if _chk["power"] != p_col and _chk["power"] is not None:
+                p_col = _chk["power"]
+                p_side = "dc" if p_col in dc_p_cands else "ac"
+            irr_col, temp_col = _chk["irradiance"], _chk["tmod"]
+            mapping_notes.extend(_chk["notes"])
+            df.attrs["data_check_tests"] = _chk["tests"]
 
         # Time: detect BY NAME first (the LLM's name-based pick, then any column
         # whose name reads like time); only if no time-like NAME exists, fall
@@ -1146,7 +1398,7 @@ def parse_contents(contents=None, filename=None, df=None, progress=None):
         # Hold a freshly-identified (not-yet-cached) mapping as "pending" so the
         # caller can commit it to the cache only if the run is GOOD.
         df.attrs["_llm_cache_pending"] = (
-            (cache_key, raw_candidates) if _cache_miss else None)
+            (cache_key, _llm_raw) if _cache_miss else None)
 
         # Build the read-only mapping table for display (canonical roles).
         _p("Building data summary…")
@@ -1189,6 +1441,13 @@ def parse_contents(contents=None, filename=None, df=None, progress=None):
             ])
 
     except Exception as e:
+        print(f"[column-mapping] failed: {type(e).__name__}: {e}", flush=True)
+        traceback.print_exc()
+        try:
+            from utils import error_log
+            error_log.record(f"Step 1 column mapping ({active_llm()[1]})", e)
+        except Exception:
+            pass
         summary_table = html.Div(
             f"Error during LLM analysis or parsing: {e}",
             className="alert alert-warning"

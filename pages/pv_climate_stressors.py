@@ -15,6 +15,7 @@ import plotly.graph_objs as go
 # import plotly.plotly as py
 # from flask_caching import Cache
 from dash.dependencies import Input, Output, State
+from dash.exceptions import PreventUpdate
 
 import numpy as np
 import pvlib
@@ -123,9 +124,9 @@ layout = dbc.Container([
                 dbc.Row([
                     dbc.Col([
                         dbc.Label('Latitude'),
-                        dbc.Input(id='pvcz-lat', value='32', type='text'),
+                        dbc.Input(id='pvcz-lat', value='32', type='text', debounce=0.5),
                         dbc.Label('Longitude'),
-                        dbc.Input(id='pvcz-lon', value='-95.23', type='text'),
+                        dbc.Input(id='pvcz-lon', value='-95.23', type='text', debounce=0.5),
                         # dbc.FormText(id='closest-message',
                         #          children='Closest point shown on map'),
                         # html.P(''),
@@ -306,9 +307,16 @@ def get_stressors(lat,lon):
     # Note df is a flattened list of lat/lon values that only includes those over land
     df = pvcz.get_pvcz_data()
 
-    # Point of interest specified by lat/lon coordinates.
-    lat_poi = float(lat)
-    lon_poi = float(lon)
+    # Point of interest specified by lat/lon coordinates. The inputs fire on
+    # every keystroke, so half-typed values ("", "-", "3a") or out-of-range
+    # numbers just keep the previous table instead of raising a 500.
+    try:
+        lat_poi = float(lat)
+        lon_poi = float(lon)
+    except (TypeError, ValueError):
+        raise PreventUpdate
+    if not (-90 <= lat_poi <= 90 and -180 <= lon_poi <= 180):
+        raise PreventUpdate
 
     # Find the closest location on land to a point of interest
     closest_index = pvcz.arg_closest_point(lat_poi, lon_poi, df['lat'],

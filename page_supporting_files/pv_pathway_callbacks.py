@@ -13,8 +13,10 @@ import plotly.graph_objects as go
 from dash_model_viewer import DashModelViewer
 
 from page_supporting_files.pv_pathway_layout import allc, FAULT_BUTTONS
+from page_supporting_files.pv_pathway_module_glb import module_glb
+from page_supporting_files.pv_pathway_minigraph import build_thumbnails, CAT_LABEL, COLORS as CAT_COLORS
 
-allc = ['#8A257F','#D476EC','#3BB1FF', '#1E51BB']
+allc = ['#6D2E6B','#A65DA3','#4A8FD4', '#1F3F8C']
 
 # =============================================================================
 # BASEMAP CONFIGURATION
@@ -47,6 +49,39 @@ allc = ['#8A257F','#D476EC','#3BB1FF', '#1E51BB']
 BASEMAP_STYLE = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
 BASEMAP_LAYERS = []
 
+
+
+# ── concise summary with "show full" toggle ─────────────────────────────────
+_SUM_MAX_WORDS = 38
+
+
+def _short_summary(text):
+    """First sentence of the v3 summary (study setup), capped at ~38 words.
+    A precomputed `summary_short` column, when present, takes priority."""
+    t = " ".join(str(text or "").split())
+    m = re.search(r"(.+?[a-z0-9\)%][.;])\s+[A-Z(]", t)
+    first = m.group(1) if m else t
+    w = first.split()
+    if len(w) > _SUM_MAX_WORDS:
+        first = " ".join(w[:_SUM_MAX_WORDS]).rstrip(",;:") + "…"
+    return first
+
+
+def _summary_block(row):
+    full = str(row.get("summary_x") or "N/A")
+    short = row.get("summary_short")
+    short = str(short) if isinstance(short, str) and short.strip() else _short_summary(full)
+    pstyle = {"marginTop": "0px", "marginBottom": "2px", "fontSize": "13px", "lineHeight": "1.5"}
+    if short.rstrip("…").strip() == full.strip():
+        return html.P(full, style=pstyle)
+    return html.Details([
+        html.Summary([
+            html.Span(short, className="sum-short"),
+            html.Span(" Show full summary ▾", className="sum-more"),
+            html.Span("Show less ▴", className="sum-less"),
+        ], style=pstyle),
+        html.P(full, style=pstyle),
+    ], className="pv-summary")
 
 def apply_basemap(fig, **map_kwargs):
     """Apply the shared basemap to a MapLibre map figure.
@@ -104,6 +139,110 @@ _GLB_BY_GROUP = {
     "other":       "/assets/pv_module_other.glb",
 }
 
+def _node_detail_sections(data):
+    """Detail panel for a clicked node (v3, 2026-11-16): description, standard class, component, measured change,
+    every link to the next step by name (evidence, edge reasoning, condition, quote) and the node's own quotes."""
+    color = CATEGORY_COLORS.get(data.get("category"), "#9ca3af")
+
+    def label(t):
+        return html.Div(t, style={"fontSize": "11px", "fontWeight": 700, "letterSpacing": "1.1px",
+                                  "color": color, "textTransform": "uppercase", "margin": "14px 0 5px"})
+    body = {"color": "#4b5563", "fontSize": "13.5px", "lineHeight": "1.6", "margin": 0}
+
+    def quote_box(q, bar):
+        where = " · ".join(x for x in [f"p. {q['page']}" if q.get("page") is not None else "",
+                                       f"line {q['line']}" if q.get("line") is not None else "",
+                                       q.get("section") or ""] if x)
+        return html.Div([
+            html.Div(f"“{q['quote']}”", style={"fontSize": "13px", "lineHeight": "1.55", "color": "#1f2937", "fontStyle": "italic"}),
+            html.Div(where, style={"fontSize": "11.5px", "color": "#6b7280", "marginTop": "4px"}) if where else None,
+        ], style={"borderLeft": f"3px solid {bar}", "background": "#f9fafb", "borderRadius": "0 8px 8px 0",
+                  "padding": "8px 10px", "marginBottom": "8px"})
+
+    def badge(t):
+        return html.Span(t, style={"display": "inline-block", "minWidth": "18px", "textAlign": "center", "fontSize": "11px",
+                                   "fontWeight": 700, "color": "#334155", "background": "#fff", "border": "1px solid #94a3b8",
+                                   "borderRadius": "4px", "padding": "0 4px", "marginRight": "6px"})
+    out = []
+    if data.get("detailed"):
+        out += [label("Description"), html.P(data["detailed"], style=body)]
+    if data.get("concept_name") and data.get("concept_name") != data.get("full_label"):
+        out += [label("Standard class"), html.P(data["concept_name"], style=body)]
+    comps = data.get("components") or []
+    if comps:
+        out += [label("Component"), html.P(", ".join(dict.fromkeys(comps)), style=body)]
+    elif data.get("reasoning") and data["reasoning"].strip().lower() != "added in review" and not data["reasoning"].startswith("Component:"):
+        out += [label("Why it is in the pathway"), html.P(data["reasoning"], style=body)]
+    if data.get("changes"):
+        out += [label("Measured change"), html.P(data["changes"], style=body)]
+
+    links = data.get("child_links") or []
+    if links:
+        out.append(label(f"Leads to · {len(links)}"))
+        for l in links:
+            kind = l.get("kind") or "forward"
+            extra = {"direct_no_mechanism": " · no mechanism stated", "cascade": " · cascade",
+                     "thermal_feedback": " · thermal feedback"}.get(kind, "")
+            row = [html.Div([badge(l.get("evidence") or "?"),
+                             html.Span("→ " + str(l.get("target_label") or l.get("target")),
+                                       style={"fontWeight": 650, "color": "#111827", "fontSize": "14px"}),
+                             html.Span(f"  {l.get('evidence_text') or ''}{extra}",
+                                       style={"color": "#6b7280", "fontSize": "12.5px", "marginLeft": "6px"})],
+                            style={"display": "flex", "alignItems": "center", "flexWrap": "wrap"})]
+            if l.get("reasoning"):
+                row.append(html.P(l["reasoning"], style={**body, "marginTop": "4px"}))
+            if l.get("moderator"):
+                row.append(html.P("Condition: " + l["moderator"], style={**body, "fontSize": "12.5px", "color": "#6b7280"}))
+            if l.get("quant"):
+                row.append(html.P("Quantified: " + l["quant"], style={**body, "fontSize": "12.5px", "color": "#6b7280"}))
+            for q in (l.get("quotes") or [])[:2]:
+                row.append(quote_box(q, "#cbd5e1"))
+            out.append(html.Div(row, style={"padding": "8px 0 6px", "borderTop": "1px solid #f1f5f9"}))
+    elif data.get("child_reasoning"):
+        out += [label("Link to the next step"), html.P(data["child_reasoning"], style=body)]
+
+    shown = {q.get("quote") for l in links for q in (l.get("quotes") or [])[:2]}
+    quotes = [q for q in (data.get("quotes") or []) if q.get("quote") not in shown]   # not repeated from the links above
+    out.append(label(f"Raw text from the paper · {len(quotes)}"))
+    if not quotes:
+        out.append(html.P("Same as the quote under \"Leads to\" above." if shown and data.get("quotes") else "No source quote recorded for this node.",
+                          style={**body, "color": "#9ca3af", "fontStyle": "italic"}))
+    for q in quotes:
+        out.append(quote_box(q, color))
+    return out
+
+
+def _module_3d(components):
+    """Rotatable 3D module: affected layers glow blue; labels are hotspots that follow their layers."""
+    src, hotspots, extra = module_glb(parse_list(components))
+    viewer = DashModelViewer(
+        id="pv-model", src=src, hotspots=hotspots,
+        alt="Exploded PV module with the affected components highlighted",
+        cameraControls=True, cameraOrbit="32deg 68deg 7.3m", cameraTarget="-0.34m 0.36m 0m",
+        # zoom disabled: radius and field of view are pinned (rotation still allowed)
+        minCameraOrbit="auto auto 7.3m", maxCameraOrbit="auto auto 7.3m",
+        fieldOfView="10deg", minFieldOfView="10deg", maxFieldOfView="10deg",
+        shadowIntensity=0.6, toneMapping="neutral", interpolationDecay=100, ar=False,
+        style={"width": "100%", "height": "118px"},
+    )
+    return html.Div([
+        viewer,
+        html.Div("+ " + ", ".join(extra), className="mv-extra") if extra else None,
+    ], className="mv-wrap")
+
+
+# Soiling and shading reduce output but do not degrade module materials.
+NON_MATERIAL_FAULTS = {"soiling", "shading"}
+
+
+def _material_faults(faults):
+    return [f for f in _fmt_list(faults) if f.lower() not in NON_MATERIAL_FAULTS]
+
+
+def _operating_faults(faults):
+    return [f for f in _fmt_list(faults) if f.lower() in NON_MATERIAL_FAULTS]
+
+
 def _glb_for_paper(pathway_components):
     """
     Pick the .glb to show for a clicked paper.
@@ -120,10 +259,28 @@ def _glb_for_paper(pathway_components):
     return _GLB_BY_GROUP["other"]
 
 KNOWN_MECHANISMS = {
-    "moisture ingress", "crack", "corrosion", "delamination",
-    "uv degradation", "hot spot", "pid", "solder fatigue",
-    "discoloration", "soiling", "shading", "lid",
-    "bypass diode failure", "glass breakage", "letid",
+    "crack",
+    "corrosion",
+    "delamination",
+    "solder fatigue",
+    "discoloration",
+    "hot spot",
+    "backsheet degradation",
+    "snail trails",
+    "glass breakage",
+    "bypass diode failure",
+    "junction box / connector failure",
+    "pid",
+    "lid",
+    "letid",
+    "uvid",
+    "tco degradation",
+    "shunting",
+    "perovskite absorber degradation",
+    "interface / transport-layer degradation",
+    "organic absorber degradation",
+    "soiling",
+    "shading",
 }
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -182,7 +339,60 @@ def is_valid_graph(lst):
     return True
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# MINI PATHWAY CARD HELPERS (map hover tooltip + map detail panel)
+# ─────────────────────────────────────────────────────────────────────────────
+_CAT_ORDER = ["stressor", "mechanism", "failure", "performance_impact"]
+
+
+def _fmt_list(x):
+    vals = [str(v) for v in (x.tolist() if hasattr(x, "tolist") else (x if isinstance(x, (list, tuple)) else ([x] if x else [])))]
+    return [v for v in vals if v and v.lower() not in ("none", "nan")]
+
+
+def _chips(values, color="#334155", bg="rgba(51,65,85,0.08)"):
+    return html.Div([
+        html.Span(v, style={"display": "inline-block", "padding": "2px 9px", "margin": "0 6px 6px 0",
+                            "borderRadius": "999px", "fontSize": "12px", "fontWeight": "500",
+                            "color": color, "background": bg, "textTransform": "capitalize"})
+        for v in values
+    ] or [html.Span("N/A", style={"fontSize": "12px", "color": "#6b7280"})])
+
+
+def _count_chips(stats):
+    cnt, ncomp = stats
+    items = []
+    for c in _CAT_ORDER:
+        if not cnt.get(c):
+            continue
+        items.append(html.Span([
+            html.Span(style={"display": "inline-block", "width": "8px", "height": "8px",
+                             "borderRadius": "2px", "background": CAT_COLORS[c], "marginRight": "5px"}),
+            f"{cnt[c]} {CAT_LABEL[c]}",
+        ], style={"display": "inline-flex", "alignItems": "center", "fontSize": "11px",
+                  "color": "#374151", "marginRight": "10px", "whiteSpace": "nowrap"}))
+    if ncomp > 1:
+        items.append(html.Span(f"{ncomp} pathways", style={"fontSize": "11px", "color": "#6b7280"}))
+    return html.Div(items, style={"display": "flex", "flexWrap": "wrap", "rowGap": "4px"})
+
+
+def _mini_graph_card(uri, stats, caption=None, height=None):
+    if not uri:
+        return html.Div()
+    return html.Div([
+        _count_chips(stats),
+        html.Img(src=uri, style={"width": "100%", "height": "auto", "display": "block",
+                                 "marginTop": "8px", **({"maxHeight": height} if height else {}),
+                                 "objectFit": "contain", "objectPosition": "top"}),
+        html.Div(caption, style={"fontSize": "11px", "color": "#6b7280", "marginTop": "6px"}) if caption else None,
+    ], style={"background": "rgba(255,255,255,0.85)", "border": "1px solid rgba(15,23,42,0.08)",
+              "borderRadius": "12px", "padding": "10px 10px 8px"})
+
+
 def register_callbacks(app, DATA, INDEX_MAP, DF, file_list):
+
+    # Pre-render SVG thumbnails of every paper's pathway once at startup (~0.4 s)
+    THUMBS = build_thumbnails(DATA)
 
     # EID → DOI lookup for source chip links
     _EID_DOI = dict(zip(DF["eid"].astype(str), DF["doi"].astype(str)))
@@ -296,18 +506,19 @@ def register_callbacks(app, DATA, INDEX_MAP, DF, file_list):
                     ),
                     html.H5(
                         row.get("title", row["eid"]),
+                        title=str(row.get("title", row["eid"])),   # full title on hover when clamped
                         style={
                             "marginBottom": "4px",
                             "display": "-webkit-box",
                             'font-weight': '600',
-                            "WebkitLineClamp": 3,
+                            "WebkitLineClamp": 4,
                             "WebkitBoxOrient": "vertical",
                             "overflow": "hidden",
                             "paddingRight": "28px",
                         }
                     ),
                     html.P([
-                        html.B("Year: "), str(row.get("year", "N/A")), html.Br(),
+                        html.B("Year: "), (str(int(row["year"])) if isinstance(row.get("year"), (int, float)) and row.get("year") == row.get("year") else str(row.get("year", "N/A"))), html.Br(),
                         html.B("Location: "),
                         str(row.get("major_affiliation_city", "N/A")), ', ',
                         str(row.get("major_affiliation_country", "N/A")),
@@ -320,24 +531,43 @@ def register_callbacks(app, DATA, INDEX_MAP, DF, file_list):
                         ),
                     ], style={"marginBottom": "4px", "fontSize": "13px", "color": "#222324"}),
                     html.Hr(),
+                    # ── components + major degradation, then the 3D module below ──
                     html.Div([
-                        html.B("Module components:"),
-                        html.P(str(row.get("pathway_components", "N/A")),
-                               style={"marginTop": "0px", "fontSize": "13px"}),
-                        html.B("Major degradation:"),
-                        html.P(str(row.get("pathway_faults", "N/A")),
-                               style={"marginTop": "0px", "fontSize": "13px"}),
-                    ], style={"marginBottom": "0px"}),
+                        html.Div([
+                            html.B("Major degradation:"),
+                            html.Div(_chips(_material_faults(row.get("pathway_faults")),
+                                            color="#6D2E6B", bg="rgba(109,46,107,0.10)"),
+                                     style={"marginTop": "4px", "marginBottom": "8px"}),
+                            # soiling / shading are operating conditions, not material degradation
+                            html.Div([
+                                html.Div("Operating condition (not material degradation):",
+                                         style={"fontSize": "12px", "color": "#6b7280", "marginBottom": "3px"}),
+                                _chips(_operating_faults(row.get("pathway_faults")),
+                                       color="#4b5563", bg="rgba(75,85,99,0.10)"),
+                            ], style={"marginBottom": "4px"}) if _operating_faults(row.get("pathway_faults")) else None,
+                            html.B("Degraded components:"),
+                            html.Div(_chips(_fmt_list(row.get("pathway_components")),
+                                            color="#0b62a1", bg="rgba(11,98,161,0.10)"),
+                                     style={"marginTop": "4px", "marginBottom": "6px"}),
+                        ], style={"flex": "1 1 auto", "minWidth": "0"}),
+                    ], style={"marginBottom": "2px"}),
+                    _module_3d(row.get("pathway_components")),
+
+                    # ── mini pathway graph ────────────────────────────
                     html.Div([
-                        html.B("Summary:"),
-                        html.P(str(row.get("summary_x", "N/A")),
-                               style={"marginTop": "0px", "fontSize": "13px", "lineHeight": "1.5"})
+                        html.B("Degradation pathway:"),
+                        html.Div(_mini_graph_card(
+                            THUMBS.get(row["eid"], {}).get("large"),
+                            THUMBS.get(row["eid"], {}).get("stats", ({}, 0)),
+                        ), id="open-pathway-mini", n_clicks=0, className="mini-graph-click",
+                           title="Click to open the full pathway",
+                           style={"marginTop": "6px", "marginBottom": "12px"}),
                     ]),
 
                     # ── View Pathway button ───────────────────────────
                     html.Button(
                         [
-                            html.Span("View Degradation Pathway"),
+                            html.Span("View pathway details"),
                             html.Span(" →", style={"marginLeft": "6px", "fontSize": "15px"}),
                         ],
                         id="open-pathway-modal-btn",
@@ -360,20 +590,13 @@ def register_callbacks(app, DATA, INDEX_MAP, DF, file_list):
                         }
                     ),
 
-                    DashModelViewer(
-                        id="pv-model",
-                        src=_glb_for_paper(row.get("pathway_components")),
-                        alt="A 3D model of an exploded PV module",
-                        cameraControls=True,
-                        cameraOrbit="70deg 70deg 50%",
-                        fieldOfView="90deg",
-                        ar=False,
-                        style={
-                            "width": "100%", "height": "150px",
-                            "marginTop": "2px",
-                            "marginLeft": "-15px",
-                        }
-                    ),
+
+                    # ── summary below the pathway (2026-11-16) ─────────
+                    html.Div([
+                        html.B("Summary:"),
+                        _summary_block(row),
+                    ], style={"marginTop": "14px", "marginBottom": "6px"}),
+
                 ]
 
                 map_detail_style = {
@@ -437,17 +660,19 @@ def register_callbacks(app, DATA, INDEX_MAP, DF, file_list):
         Output("modal-paper-title", "children"),
 
         Input("open-pathway-modal-btn", "n_clicks"),
+        Input("open-pathway-mini", "n_clicks"),
         Input("pathway-modal", "is_open"),
 
         State("selected-file", "data"),
         State("graph", "elements"),
         prevent_initial_call=True,
     )
-    def toggle_pathway_modal(open_clicks, is_open, file_idx, elements):
+    def toggle_pathway_modal(open_clicks, mini_clicks, is_open, file_idx, elements):
         ctx = dash.callback_context
         triggered = ctx.triggered_id
 
-        if triggered == "open-pathway-modal-btn" and open_clicks:
+        if (triggered == "open-pathway-modal-btn" and open_clicks) or \
+                (triggered == "open-pathway-mini" and mini_clicks):
             title = ""
             if file_idx is not None and file_idx in INDEX_MAP:
                 file_name = INDEX_MAP[file_idx]
@@ -605,7 +830,8 @@ def register_callbacks(app, DATA, INDEX_MAP, DF, file_list):
             zoom=2,
         )
 
-        fig.update_traces(marker=dict(size=16, opacity=0.3))
+        fig.update_traces(marker=dict(size=16, opacity=0.3),
+                          hoverinfo="none", hovertemplate=None)
 
         fig.update_layout(
             legend_title_text="Component Type",
@@ -626,7 +852,9 @@ def register_callbacks(app, DATA, INDEX_MAP, DF, file_list):
                 lon=[row["longitude"]],
                 mode="markers",
                 marker=dict(size=22, opacity=1, color="#F4BC05"),
-                name="selected"
+                name="selected",
+                customdata=[[selected_idx]],
+                hoverinfo="none",
             )
 
         apply_basemap(
@@ -643,6 +871,49 @@ def register_callbacks(app, DATA, INDEX_MAP, DF, file_list):
         fig.update_layout(uirevision="constant")
 
         return fig
+
+    # =========================================================================
+    # MAP HOVER CARD — title, meta, chips and a mini pathway graph
+    # =========================================================================
+    @app.callback(
+        Output("map-tooltip", "show"),
+        Output("map-tooltip", "bbox"),
+        Output("map-tooltip", "children"),
+        Input("map", "hoverData"),
+    )
+    def show_map_tooltip(hover_data):
+        if not hover_data or not hover_data.get("points"):
+            return False, dash.no_update, dash.no_update
+        pt = hover_data["points"][0]
+        cd = pt.get("customdata")
+        if cd is None:
+            return False, dash.no_update, dash.no_update
+        idx = cd[0] if isinstance(cd, (list, tuple)) else cd
+        try:
+            row = DF.iloc[int(idx)]
+        except Exception:
+            return False, dash.no_update, dash.no_update
+        th = THUMBS.get(row["eid"], {})
+        year = row.get("year")
+        year = str(int(year)) if isinstance(year, (int, float)) and year == year else str(year or "")
+        place = ", ".join(str(v) for v in (row.get("major_affiliation_city"), row.get("major_affiliation_country"))
+                          if v and str(v) != "nan")
+        faults = _fmt_list(row.get("pathway_faults"))[:4]
+        children = html.Div([
+            html.Div(str(row.get("title") or row["eid"]), style={
+                "fontWeight": "650", "fontSize": "13.5px", "lineHeight": "1.3", "color": "#0f172a",
+                "display": "-webkit-box", "WebkitLineClamp": 2, "WebkitBoxOrient": "vertical",
+                "overflow": "hidden", "whiteSpace": "normal"}),
+            html.Div(" · ".join(v for v in (year, place) if v),
+                     style={"fontSize": "11.5px", "color": "#6b7280", "margin": "3px 0 8px"}),
+            html.Div(_chips(faults, color="#6D2E6B", bg="rgba(109,46,107,0.10)"),
+                     style={"marginBottom": "2px"}) if faults else None,
+            _mini_graph_card(th.get("small"), th.get("stats", ({}, 0)), height="230px"),
+            html.Div("Click the point for details →",
+                     style={"fontSize": "11px", "color": "#2563eb", "marginTop": "8px", "fontWeight": "500"}),
+        ], style={"width": "330px", "padding": "12px 14px", "whiteSpace": "normal",
+                  "fontFamily": "Inter, system-ui, -apple-system, sans-serif"})
+        return True, pt.get("bbox"), children
 
     # =========================================================================
     # NODE HOVER CLASS TOGGLE — adds 'mouseover' class for CSS hover effect
@@ -866,7 +1137,7 @@ def register_callbacks(app, DATA, INDEX_MAP, DF, file_list):
                 )
 
             return html.Div([
-                html.P(data["label"], style={
+                html.P(data.get("full_label") or data["label"], style={
                     "marginBottom": "6px", "fontWeight": "700",
                     "fontSize": "17px", "lineHeight": "1.4",
                     "color": "#1f2937", "letterSpacing": "0.2px",
@@ -888,10 +1159,7 @@ def register_callbacks(app, DATA, INDEX_MAP, DF, file_list):
                     )
                 ], style={"display": "flex", "alignItems": "center", "marginBottom": "10px"}),
                 html.Hr(style={"borderColor": "#eee", "margin": "8px 0"}),
-                html.P(data.get("title", ""), style={
-                    "color": "#666", "fontSize": "14px",
-                    "lineHeight": "1.7", "marginTop": "8px"
-                })
+                *_node_detail_sections(data),
             ])
 
     # =========================================================================
@@ -941,22 +1209,8 @@ def register_callbacks(app, DATA, INDEX_MAP, DF, file_list):
                 {"display": "block"}
             )
 
-        return (
-            html.Div([
-                html.B(f"{count} data points selected", style={"fontSize": "15px"}),
-            ]),
-            {
-                "background": "rgba(220,234,247, 0.55)",
-                "backdropFilter": "blur(12px)",
-                "border": "1px solid rgba(255,255,255,0.1)",
-                "boxShadow": "0 8px 30px rgba(200,200,200,0.2)",
-                "padding": "16px",
-                "borderRadius": "14px",
-                "color": "#42454c",
-                "width": "350px",
-                "zIndex": 20,
-            }
-        )
+        # data present: no count box (only the "No data selected" hint above is shown)
+        return [], {"display": "none"}
 
     # =========================================================================
     # COMMON PATHWAY WIKI PANEL

@@ -11,6 +11,7 @@ import time
 from flask import request
 import importlib
 import traceback
+import os
 import sys
 
 from app import app
@@ -35,20 +36,65 @@ for _p in ("home", "field_degradation", "pv_image", "pvcopilot", "pvcopilot_2607
         print(f"ERROR: page {_p} not loaded: {BROKEN_PAGES[_p]}")
 
 # Internal dataset-review tool at /dataset-review/ (a separate Dash app on the same server).
-# Deliberately not linked from the navbar or any page: internal testing only.
-try:
-    import dataset_review
-    dataset_review.mount(server)
-except Exception as _e:  # never let it break the public site
-    print(f"dataset review not mounted: {_e}")
+# Turned off: the code stays in dataset_review/, but it is neither mounted nor linked.
+# Set ENABLE_DATASET_REVIEW=1 to bring it back.
+DATASET_REVIEW_ENABLED = os.environ.get("ENABLE_DATASET_REVIEW", "").lower() in ("1", "true", "yes")
+if DATASET_REVIEW_ENABLED:
+    try:
+        import dataset_review
+        dataset_review.mount(server)
+    except Exception as _e:  # never let it break the public site
+        DATASET_REVIEW_ENABLED = False
+        print(f"dataset review not mounted: {_e}")
+
+if not DATASET_REVIEW_ENABLED:
+    # a real 404 (not the Dash shell) so search engines drop the old URL
+    @server.route("/dataset-review")
+    @server.route("/dataset-review/")
+    @server.route("/dataset-review/<path:_rest>")
+    def _dataset_review_off(_rest=None):
+        return "Not found", 404, {"Content-Type": "text/plain"}
 
 # ------------------------------------------------
 # Lazy page loader
 # ------------------------------------------------
+CONTACT_NAME, CONTACT_EMAIL = "Baojie Li", "baojieli@lbl.gov"
+
+_STATUS = {   # kind -> (icon, title, message)
+    "unavailable": ("🛠", "This tool is temporarily unavailable",
+                    "We're working on it and it will be back soon. The other tools are still running."),
+    "error": ("⚡", "Something went wrong",
+              "This page hit an error on our side. Please try again in a moment."),
+    "404": ("🧭", "Page not found",
+            "The address may be mistyped, or the page has moved."),
+}
+
+
+def status_page(kind):
+    """Friendly full-width card for broken / failed / unknown pages
+    (styles: assets/status_page.css)."""
+    icon, title, msg = _STATUS[kind]
+    return html.Div(html.Div([
+        html.Div(icon, className="pvs-icon"),
+        html.Div("404" if kind == "404" else "PVTOOLS", className="pvs-eyebrow"),
+        html.H2(title, className="pvs-title"),
+        html.P(msg, className="pvs-msg"),
+        html.Div([
+            html.A("← Back to home", href="/", className="pvs-btn pvs-btn-primary"),
+            html.A("Report this issue", className="pvs-btn",
+                   href=f"mailto:{CONTACT_EMAIL}?subject=PVTOOLS%20issue"),
+        ], className="pvs-actions"),
+        html.Div([
+            "Questions or need this tool urgently? Contact ",
+            html.B(CONTACT_NAME), " · ",
+            html.A(CONTACT_EMAIL, href=f"mailto:{CONTACT_EMAIL}"),
+        ], className="pvs-contact"),
+    ], className="pvs-card"), className="container pvs-wrap")
+
+
 def load_page(page_name):
     if page_name in BROKEN_PAGES:
-        return html.Div([html.H3("This tool is temporarily unavailable."),
-                         html.P("It will be back after the next update.")])
+        return status_page("unavailable")
     module = importlib.import_module(f"pages.{page_name}")
     return module.get_layout()
 
@@ -174,10 +220,10 @@ navbar = dbc.NavbarSimple(
                 *[_tool_menu_item(*t) for t in TOOL_MENU],
                 dbc.DropdownMenuItem(divider=True),
                 # separate Dash app on the same server -> full page load (external_link)
-                dbc.DropdownMenuItem(
+                *([dbc.DropdownMenuItem(
                     "Dataset review (internal)", href='/dataset-review/', external_link=True,
                     className='pvt-internal-item'
-                ),
+                )] if DATASET_REVIEW_ENABLED else []),
                 dbc.DropdownMenuItem(
                     "Usage dashboard (admin)", href='/admin',
                     className='pvt-internal-item'
@@ -196,7 +242,7 @@ navbar = dbc.NavbarSimple(
                 src="https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png",
                 style={"height": "30px", "filter": "invert(1)"}
             ),
-            href="https://github.com/lbj2011/pvtools",
+            href="https://github.com/baojiel/pvtools",
             target="_blank"
         )
     ],
@@ -252,7 +298,7 @@ footer = html.Footer(
                             html.Ul(className="pvt-footer-list", children=[
                                 html.Li(html.A(
                                     "GitHub",
-                                    href="https://github.com/lbj2011/pvtools",
+                                    href="https://github.com/baojiel/pvtools",
                                     target="_blank",
                                     className="pvt-footer-link pvt-ico-github")),
                                 html.Li(html.A(
@@ -301,13 +347,9 @@ def display_page(pathname):
             # Full traceback goes to the server log only; users see a plain
             # message (a traceback exposes server paths and code structure).
             print(f"ERROR loading {pathname}:\n{traceback.format_exc()}")
-            body = html.Div([
-                html.H3("Error loading page"),
-                html.P("Something went wrong on our side. Please try again later "
-                       "or report it on GitHub."),
-            ])
+            body = status_page("error")
     else:
-        body = html.H3("404")
+        body = status_page("404")
 
     return [
         header,
